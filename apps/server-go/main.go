@@ -1,0 +1,82 @@
+package main
+
+import (
+	"context"
+	"errors"
+	"log"
+	"net"
+	"net/http"
+	"os"
+	"os/signal"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"syscall"
+	"time"
+	"unicode/utf16"
+
+	"github.com/lizhian/email2api/apps/server-go/internal/httpapi"
+	"github.com/lizhian/email2api/apps/server-go/internal/store"
+)
+
+func main() {
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	if err := run(ctx); err != nil {
+		log.Fatal(err)
+	}
+}
+
+func run(ctx context.Context) error {
+	token := os.Getenv("EMAIL2API_TOKEN")
+	if len(utf16.Encode([]rune(token))) < 32 {
+		return errors.New("EMAIL2API_TOKEN is required and must contain at least 32 characters")
+	}
+	port, err := strconv.Atoi(strings.TrimSpace(env("PORT", "3000")))
+	if err != nil || port < 1 || port > 65535 {
+		return errors.New("PORT must be a valid TCP port")
+	}
+	interval, err := strconv.Atoi(strings.TrimSpace(env("SYNC_INTERVAL_SECONDS", "10")))
+	if err != nil || interval < 5 || interval > 3600 {
+		return errors.New("SYNC_INTERVAL_SECONDS must be between 5 and 3600")
+	}
+	path := filepath.Join(env("EMAIL2API_DATA_DIR", "/data"), "email2api.db")
+	db, err := store.Open(path, token, interval)
+	if err != nil {
+		return err
+	}
+	defer db.Close()
+
+	addr := net.JoinHostPort(env("HOST", "0.0.0.0"), strconv.Itoa(port))
+	listener, err := net.Listen("tcp", addr)
+	if err != nil {
+		return err
+	}
+	server := &http.Server{
+		Handler:           httpapi.New(token, db),
+		ReadHeaderTimeout: 5 * time.Second,
+		IdleTimeout:       60 * time.Second,
+	}
+	served := make(chan error, 1)
+	go func() { served <- server.Serve(listener) }()
+	log.Printf("email2api listening on %s", listener.Addr())
+	select {
+	case err := <-served:
+		return err
+	case <-ctx.Done():
+		shutdown, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		if err := server.Shutdown(shutdown); err != nil {
+			_ = server.Close()
+			return err
+		}
+		return nil
+	}
+}
+
+func env(name, fallback string) string {
+	if value, ok := os.LookupEnv(name); ok {
+		return value
+	}
+	return fallback
+}
