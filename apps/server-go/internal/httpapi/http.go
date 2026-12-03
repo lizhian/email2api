@@ -19,6 +19,7 @@ func New(token string, db *store.Store) http.Handler {
 	mux.HandleFunc("POST /api/v1/auth/verify", bearer(token, func(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
 	}))
+	smtpRoutes{db: db}.register(mux, token)
 	accounts := accountRoutes{db}
 	mux.HandleFunc("GET /api/v1/accounts", bearer(token, accounts.list))
 	mux.HandleFunc("POST /api/v1/accounts", bearer(token, accounts.create))
