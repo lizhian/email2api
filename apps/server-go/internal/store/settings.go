@@ -127,32 +127,20 @@ func (s *Store) UpdateSettings(ctx context.Context, input SettingsUpdate) (Setti
 }
 
 func pruneMessages(ctx context.Context, tx *sql.Tx, maxMessages int) ([]RetentionDeletion, error) {
-	rows, err := tx.QueryContext(ctx, `DELETE FROM messages WHERE id IN (
+	var changes []MessageChange
+	err := deletedMessages(ctx, tx, &changes, `id IN (
 		SELECT id FROM (
 			SELECT id, row_number() OVER (PARTITION BY account_id
-				ORDER BY display_time DESC, folder_kind ASC, mailbox_key ASC, uid DESC) AS position
+				ORDER BY `+retentionOrder+`) AS position
 			FROM messages
 		) WHERE position > ?
-	) RETURNING account_id, folder_kind, id`, maxMessages)
+	)`, maxMessages)
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
-	groups := make(map[[2]string]int)
-	var deleted []RetentionDeletion
-	for rows.Next() {
-		var account, folder, id string
-		if err := rows.Scan(&account, &folder, &id); err != nil {
-			return nil, err
-		}
-		key := [2]string{account, folder}
-		index, exists := groups[key]
-		if !exists {
-			index = len(deleted)
-			groups[key] = index
-			deleted = append(deleted, RetentionDeletion{AccountID: account, Folder: folder})
-		}
-		deleted[index].IDs = append(deleted[index].IDs, id)
+	var deletions []RetentionDeletion
+	for _, change := range changes {
+		deletions = append(deletions, RetentionDeletion{AccountID: change.AccountID, Folder: change.Folder, IDs: change.DeletedIDs})
 	}
-	return deleted, rows.Err()
+	return deletions, nil
 }

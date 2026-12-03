@@ -52,8 +52,10 @@ func run(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
+	api := httpapi.New(token, db)
+	defer api.Close()
 	server := &http.Server{
-		Handler:           httpapi.New(token, db),
+		Handler:           api,
 		ReadHeaderTimeout: 5 * time.Second,
 		IdleTimeout:       60 * time.Second,
 	}
@@ -64,6 +66,7 @@ func run(ctx context.Context) error {
 	case err := <-served:
 		return err
 	case <-ctx.Done():
+		api.Close()
 		shutdown, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
 		if err := server.Shutdown(shutdown); err != nil {

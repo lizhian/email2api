@@ -80,6 +80,7 @@ type AccountUpdateResult struct {
 	Account          Account
 	RestartIMAP      bool
 	AddressesChanged bool
+	Reclassified     []MessageChange
 }
 
 const publicAccountSelect = `SELECT id, config_enc, status, sync_mode, last_sync_at, error_enc, created_at, updated_at,
@@ -293,6 +294,13 @@ func (s *Store) UpdateAccount(ctx context.Context, id string, email, password *s
 	}
 	result = AccountUpdateResult{Account: account, RestartIMAP: restart,
 		AddressesChanged: current.Email != nextEmail || !slices.Equal(current.Aliases, aliases)}
+	if result.AddressesChanged {
+		current.Email, current.Aliases = nextEmail, aliases
+		result.Reclassified, err = s.reclassifyAccountMessages(ctx, tx, current)
+		if err != nil {
+			return result, err
+		}
+	}
 	return result, tx.Commit()
 }
 
