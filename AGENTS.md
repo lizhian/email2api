@@ -135,3 +135,17 @@ npm run test -w @email2api/web
 - 提交信息使用简洁的 Conventional Commits 风格，例如 `fix: serialize mailbox synchronization`。
 - 除非用户明确要求，不自动提交、推送、创建标签或修改发布产物。
 - 禁止使用 `git reset --hard`、`git checkout --` 等破坏性命令清理用户改动。
+
+## Agent skills
+
+### Issue tracker
+
+Track specs, tickets, and dependencies in GitHub Issues. See [issue tracker conventions](docs/agents/issue-tracker.md).
+
+### Triage labels
+
+Map triage roles to GitHub labels using the [label definitions](docs/agents/triage-labels.md).
+
+### Domain docs
+
+Use the [single-context layout](docs/agents/domain.md) for project terminology and architecture decisions.
