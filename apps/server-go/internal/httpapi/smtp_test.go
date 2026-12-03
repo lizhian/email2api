@@ -1,6 +1,7 @@
 package httpapi_test
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"crypto/tls"
@@ -452,6 +453,47 @@ func TestSMTPServerCancellationClosesHTTPWithoutSuccess(t *testing.T) {
 	if err := <-done; !errors.Is(err, io.EOF) {
 		t.Fatalf("expected the HTTP connection to close, got %v", err)
 	}
+}
+
+func TestSMTPShutdownInterruptsUnfinishedUpload(t *testing.T) {
+	temp := t.TempDir()
+	t.Setenv("TMPDIR", temp)
+	setup := configServer(t, filepath.Join(temp, "email2api.db"))
+	base, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	server := httptest.NewUnstartedServer(setup.Config.Handler)
+	server.Config.BaseContext = func(net.Listener) context.Context { return base }
+	server.Start()
+	defer server.Close()
+
+	conn, err := net.Dial("tcp", server.Listener.Addr().String())
+	require(t, err)
+	defer conn.Close()
+	require(t, conn.SetDeadline(time.Now().Add(5*time.Second)))
+	_, err = fmt.Fprintf(conn, "POST /api/v1/messages/send HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer %s\r\n"+
+		"Content-Type: multipart/form-data; boundary=fixture\r\nContent-Length: 100000\r\n\r\n"+
+		"--fixture\r\nContent-Disposition: form-data; name=\"attachments\"; filename=\"fixture.txt\"\r\n\r\nunfinished", token)
+	require(t, err)
+	deadline := time.Now().Add(3 * time.Second)
+	for {
+		files, err := filepath.Glob(filepath.Join(temp, "email2api-send-*", "attachment-*"))
+		require(t, err)
+		if len(files) == 1 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("upload did not start writing the attachment")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	cancel()
+	shutdown, stop := context.WithTimeout(t.Context(), time.Second)
+	defer stop()
+	require(t, server.Config.Shutdown(shutdown))
+	if _, err := http.ReadResponse(bufio.NewReader(conn), nil); !errors.Is(err, io.EOF) && !errors.Is(err, io.ErrUnexpectedEOF) {
+		t.Fatalf("expected the unfinished HTTP request to abort, got %v", err)
+	}
+	assertSMTPTempClean(t, temp)
 }
 
 func assertSMTPTempClean(t *testing.T, temp string) {

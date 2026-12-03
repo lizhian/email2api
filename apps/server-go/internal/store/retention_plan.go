@@ -42,6 +42,7 @@ func (s *Store) PlanRetention(ctx context.Context, account string, window Mailbo
 	if err := rows.Err(); err != nil {
 		return err
 	}
+	// Match retentionOrder so planning and eviction select the same messages.
 	slices.SortFunc(candidates, func(a, b candidate) int {
 		return cmp.Or(cmp.Compare(b.date, a.date), cmp.Compare(a.folder, b.folder), cmp.Compare(a.key, b.key), cmp.Compare(b.uid, a.uid))
 	})

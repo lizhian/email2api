@@ -9,6 +9,28 @@ import (
 
 var ErrSyncConfigChanged = errors.New("IMAP configuration changed during sync")
 
+func (s *Store) RemoveMissingJunk(ctx context.Context, expected StoredAccount) ([]MessageChange, error) {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return nil, err
+	}
+	defer tx.Rollback()
+	if _, err := s.currentSyncAccount(ctx, tx, expected); err != nil {
+		return nil, err
+	}
+	var changes []MessageChange
+	if err := deletedMessages(ctx, tx, &changes, "account_id = ? AND folder_kind = 'junk'", expected.ID); err != nil {
+		return nil, err
+	}
+	if _, err := tx.ExecContext(ctx, "DELETE FROM folders WHERE account_id = ? AND kind = 'junk'", expected.ID); err != nil {
+		return nil, err
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, err
+	}
+	return changes, nil
+}
+
 type AccountSyncState struct {
 	AccountID    string  `json:"accountId"`
 	Status       string  `json:"status"`

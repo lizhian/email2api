@@ -2,6 +2,7 @@ package httpapi
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"io"
@@ -12,6 +13,7 @@ import (
 	"os"
 	"regexp"
 	"strings"
+	"time"
 
 	"github.com/lizhian/email2api/apps/server-go/internal/jsstring"
 )
@@ -110,6 +112,17 @@ func (upload *smtpUpload) read(w http.ResponseWriter, r *http.Request, maximum i
 		writeError(w, 400, "VALIDATION_ERROR", "发信请求必须使用 multipart/form-data")
 		return false
 	}
+	// Cancel a blocked body read before the server waits for this handler to exit.
+	done := make(chan struct{})
+	stop := context.AfterFunc(r.Context(), func() {
+		defer close(done)
+		_ = http.NewResponseController(w).SetReadDeadline(time.Now())
+	})
+	defer func() {
+		if !stop() {
+			<-done
+		}
+	}()
 	var total int64
 	for {
 		part, err := reader.NextRawPart()

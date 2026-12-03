@@ -94,7 +94,7 @@ func authenticate(client *imapclient.Client, account store.StoredAccount) error 
 		case caps.Has(imap.AuthCap("PLAIN")):
 			err = client.Authenticate(sasl.NewPlainClient("", account.Email, account.Password))
 		case caps.Has(imap.AuthCap("LOGIN")):
-			err = client.Authenticate(sasl.NewLoginClient(account.Email, account.Password))
+			err = client.Authenticate(imapLogin{username: account.Email, password: account.Password})
 		default:
 			err = client.Login(account.Email, account.Password).Wait()
 		}
@@ -111,6 +111,23 @@ func authenticate(client *imapclient.Client, account store.StoredAccount) error 
 		return err
 	}
 	return nil
+}
+
+type imapLogin struct{ username, password string }
+
+func (auth imapLogin) Start() (string, []byte, error) {
+	return sasl.Login, []byte(auth.username), nil
+}
+
+func (auth imapLogin) Next(challenge []byte) ([]byte, error) {
+	switch strings.ToLower(strings.TrimRight(string(challenge), ":\x00")) {
+	case "username", "user name":
+		return []byte(auth.username), nil
+	case "password":
+		return []byte(auth.password), nil
+	default:
+		return nil, sasl.ErrUnexpectedServerChallenge
+	}
 }
 
 type Mailbox struct {

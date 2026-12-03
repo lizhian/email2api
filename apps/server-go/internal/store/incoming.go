@@ -81,6 +81,7 @@ type MailboxWindow struct {
 	Path, Kind string
 	Validity   uint32
 	Messages   []IncomingMessage
+	bodies     *mailboxBodies
 }
 
 type IncomingMessage struct {
@@ -91,6 +92,8 @@ type IncomingMessage struct {
 	Attachments []mailcontent.Attachment
 	Headers     []byte
 	Omit        bool
+	bodyOffset  int64
+	bodySize    int
 }
 
 func (w MailboxWindow) Folder() string {
@@ -179,6 +182,13 @@ func (s *Store) saveMailbox(ctx context.Context, tx *sql.Tx, account StoredAccou
 		exists := err == nil
 		if err != nil && !errors.Is(err, sql.ErrNoRows) {
 			return err
+		}
+		if message.bodySize != 0 {
+			content, err := s.readMailboxBody(window.bodies, message)
+			if err != nil {
+				return err
+			}
+			message.Content = content
 		}
 		if !exists && message.Content == nil {
 			// A settings update can evict a previously cached UID while FETCH is in flight.

@@ -83,6 +83,16 @@ func TestHealthAndBearer(t *testing.T) {
 	}
 }
 
+func TestNoncanonicalAPIPathReturnsJSONNotFound(t *testing.T) {
+	api := httpapi.New(token, nil)
+	defer api.Close()
+	response := httptest.NewRecorder()
+	api.ServeHTTP(response, httptest.NewRequest("GET", "/api/v1//settings", nil))
+	if response.Code != 404 || strings.TrimSpace(response.Body.String()) != `{"error":{"code":"NOT_FOUND","message":"接口不存在"}}` {
+		t.Fatalf("noncanonical API path: %d %s", response.Code, response.Body.String())
+	}
+}
+
 func request(t *testing.T, server *httptest.Server, method, path, auth string) (int, []byte) {
 	t.Helper()
 	return requestJSON(t, server, method, path, auth, "")

@@ -17,10 +17,7 @@ import (
 
 var errIncompleteFetch = errors.New("incomplete IMAP FETCH")
 
-const (
-	maxStagedBodyBytes     = 64 << 20
-	maxStagedMetadataBytes = 32 << 20
-)
+const maxStagedMetadataBytes = 32 << 20
 
 type metadata struct {
 	uid       imap.UID
@@ -48,11 +45,11 @@ func SyncSelected(ctx context.Context, db *store.Store, client *imapclient.Clien
 	if err != nil {
 		return nil, err
 	}
+	defer metadata.window.CloseStagedBodies()
 	if err := db.PlanRetention(ctx, account.ID, metadata.window, limit); err != nil {
 		return nil, err
 	}
-	budget = maxStagedBodyBytes
-	if err := hydrate(ctx, client, &metadata, &budget); err != nil {
+	if err := hydrate(ctx, db, client, &metadata); err != nil {
 		return nil, err
 	}
 	if !sameSelection(client, box.Path, selected.NumMessages) {
@@ -169,7 +166,7 @@ func sameSelection(client *imapclient.Client, path string, count uint32) bool {
 	return selected != nil && selected.Name == path && selected.NumMessages == count
 }
 
-func hydrate(ctx context.Context, client *imapclient.Client, metadata *windowMetadata, budget *int) error {
+func hydrate(ctx context.Context, db *store.Store, client *imapclient.Client, metadata *windowMetadata) error {
 	for i := range metadata.window.Messages {
 		message := &metadata.window.Messages[i]
 		if message.Omit || message.Content == nil {
@@ -183,16 +180,9 @@ func hydrate(ctx context.Context, client *imapclient.Client, metadata *windowMet
 		if err != nil {
 			return fmt.Errorf("fetch UID %d body: %w", row.uid, err)
 		}
-		size := len(content.Text) + len(content.Preview) + len(content.Subject)
-		if content.HTML != nil {
-			size += len(*content.HTML)
+		if err := db.StageMailboxBody(&metadata.window, i, content); err != nil {
+			return fmt.Errorf("stage UID %d body: %w", row.uid, err)
 		}
-		*budget -= size
-		if *budget < 0 {
-			// shortcut: bound staged bodies in memory, use disk staging for larger individual syncs.
-			return errors.New("IMAP sync exceeded its staged body limit")
-		}
-		message.Content = content
 	}
 	return nil
 }

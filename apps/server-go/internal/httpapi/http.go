@@ -8,6 +8,7 @@ import (
 	"log/slog"
 	"net/http"
 	"os"
+	"path"
 	"strings"
 	"time"
 
@@ -107,7 +108,15 @@ func NewWithOptions(token string, db *store.Store, options Options) *API {
 		}
 		writeError(w, http.StatusNotFound, "NOT_FOUND", "资源不存在")
 	})
-	return &API{Handler: mux, events: events, supervisor: supervisor}
+	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		escaped := r.URL.EscapedPath()
+		if strings.HasPrefix(r.URL.Path, "/api/") && path.Clean(escaped) != escaped {
+			writeError(w, http.StatusNotFound, "NOT_FOUND", "接口不存在")
+			return
+		}
+		mux.ServeHTTP(w, r)
+	})
+	return &API{Handler: handler, events: events, supervisor: supervisor}
 }
 
 // Start begins background synchronization for saved and newly created accounts.

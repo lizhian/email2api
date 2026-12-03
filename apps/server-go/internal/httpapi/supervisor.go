@@ -177,6 +177,11 @@ func (a *accountWorker) run() {
 			a.account = account
 			a.publish("connecting", nil, "", false)
 			boxes, idle, problem := a.discover()
+			if problem == "" && !slices.ContainsFunc(boxes, func(box imapmail.Mailbox) bool { return box.Kind == "junk" }) {
+				if err := a.removeMissingJunk(); err != nil {
+					problem = "邮件同步失败"
+				}
+			}
 			if problem == "" {
 				a.runFolders(boxes, idle)
 				return
@@ -185,6 +190,21 @@ func (a *accountWorker) run() {
 		}
 		waitIMAPRetry(a.ctx, attempt)
 	}
+}
+
+func (a *accountWorker) removeMissingJunk() error {
+	ctx, cancel := context.WithTimeout(a.ctx, 5*time.Second)
+	defer cancel()
+	unlock, err := a.supervisor.lockMailboxUpdate(ctx, a.id)
+	if err != nil {
+		return err
+	}
+	defer unlock()
+	changes, err := a.supervisor.db.RemoveMissingJunk(ctx, a.account)
+	if err == nil {
+		a.supervisor.events.messages(changes)
+	}
+	return err
 }
 
 func (a *accountWorker) discover() ([]imapmail.Mailbox, bool, string) {

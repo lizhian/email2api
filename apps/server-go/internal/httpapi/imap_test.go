@@ -74,9 +74,11 @@ func TestManualIMAPSyncAndEvents(t *testing.T) {
 				if step >= 4 {
 					spam = "Spam-2"
 				}
-				reply = "* LIST () \"/\" INBOX\r\n" + fmt.Sprintf("* LIST (\\Junk) \"/\" %s\r\n", spam) +
-					"* LIST (\\Sent) \"/\" Sent\r\n"
-				if step != 6 {
+				reply = "* LIST () \"/\" INBOX\r\n* LIST (\\Sent) \"/\" Sent\r\n"
+				if step != 7 {
+					reply += fmt.Sprintf("* LIST (\\Junk) \"/\" %s\r\n", spam)
+				}
+				if step != 6 && step != 7 {
 					reply += "* LIST (\\Noselect) \"/\" Work\r\n* LIST () \"/\" Work/Receipts\r\n"
 				}
 				if step == 3 {
@@ -146,7 +148,7 @@ func TestManualIMAPSyncAndEvents(t *testing.T) {
 						reply += fixtureMetadata(3, 42, "03 Nov 2026", headers, false)
 						reply += fixtureMetadata(4, 43, "04 Nov 2026", headers, true)
 					}
-					if step == 6 {
+					if step == 6 || step == 7 {
 						reply = strings.Replace(reply, "UID 42 FLAGS ()", "UID 42 FLAGS (\\Seen)", 1)
 					}
 				} else {
@@ -337,6 +339,13 @@ func TestManualIMAPSyncAndEvents(t *testing.T) {
 	if !strings.Contains(boxes, `"available":false,"selectedMode":"polling"`) {
 		t.Fatalf("missing saved folder was not reported: %s", boxes)
 	}
+	phase.Store(7)
+	configRequest(t, server, "PATCH", path, `{"password":"fixture-password"}`, 200)
+	awaitFrame(t, stream, "event: messages.changed", `"folder":"junk"`, `"deletedIds":["`+newJunk[0].ID+`"]`)
+	if got := list("junk"); len(got) != 0 {
+		t.Fatalf("successful discovery without a junk folder left old junk: %+v", got)
+	}
+	wait("warning")
 	configRequest(t, server, "PATCH", "/api/v1/settings", `{"maxMessagesPerAccount":1}`, 200)
 	awaitFrame(t, stream, "event: messages.changed", `"deletedIds":["`)
 	if len(list("all")) != 1 || len(list("junk")) != 0 {
@@ -408,11 +417,13 @@ func TestIMAPConnectionRequiresVerifiedTLS(t *testing.T) {
 	for _, scenario := range []struct {
 		name            string
 		trust, startTLS bool
+		login           bool
 		status          int
 	}{
-		{"STARTTLS with provider ID and PLAIN auth", true, true, 200},
-		{"untrusted STARTTLS certificate", false, true, 502},
-		{"STARTTLS unavailable", true, false, 502},
+		{"STARTTLS with provider ID and PLAIN auth", true, true, false, 200},
+		{"STARTTLS with two LOGIN prompts", true, true, true, 200},
+		{"untrusted STARTTLS certificate", false, true, false, 502},
+		{"STARTTLS unavailable", true, false, false, 502},
 	} {
 		t.Run(scenario.name, func(t *testing.T) {
 			var authenticated atomic.Bool
@@ -452,7 +463,10 @@ func TestIMAPConnectionRequiresVerifiedTLS(t *testing.T) {
 					return
 				}
 				conn, read = secure, bufio.NewReader(secure)
-				const caps = "IMAP4rev1 ID LOGINDISABLED AUTH=PLAIN SASL-IR"
+				caps := "IMAP4rev1 ID LOGINDISABLED AUTH=PLAIN SASL-IR"
+				if scenario.login {
+					caps = "IMAP4rev1 ID LOGINDISABLED AUTH=LOGIN"
+				}
 				identified := false
 				for {
 					line, err := read.ReadString('\n')
@@ -466,6 +480,19 @@ func TestIMAPConnectionRequiresVerifiedTLS(t *testing.T) {
 					case command == `ID ("name" "email2api")`:
 						identified = true
 						send(`* ID ("name" "fixture")` + "\r\n" + tag + " OK ID\r\n")
+					case scenario.login && command == "AUTHENTICATE LOGIN":
+						for _, pair := range [][2]string{{"Username:", "local@example.test"}, {"Password:", "fixture-password"}} {
+							if !send("+ " + base64.StdEncoding.EncodeToString([]byte(pair[0])) + "\r\n") {
+								return
+							}
+							answer, err := read.ReadString('\n')
+							if err != nil || strings.TrimSpace(answer) != base64.StdEncoding.EncodeToString([]byte(pair[1])) {
+								t.Errorf("incorrect LOGIN response to %s", pair[0])
+								return
+							}
+						}
+						authenticated.Store(true)
+						send(tag + " OK [CAPABILITY IMAP4rev1 ID] authenticated\r\n")
 					case strings.HasPrefix(command, "AUTHENTICATE PLAIN "):
 						secret := base64.StdEncoding.EncodeToString([]byte("\x00local@example.test\x00fixture-password"))
 						if !identified || strings.TrimPrefix(command, "AUTHENTICATE PLAIN ") != secret {
