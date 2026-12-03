@@ -163,8 +163,83 @@ function verify() {
   }
 }
 
+async function configReference(db, app) {
+  const [account, other] = db.listAccounts();
+  const accountPath = `/api/v1/accounts/${account.id}`;
+  db.updateSyncFolders(account.id, [{ path: mailboxPath, mode: "polling" }]);
+  db.setAccountStatus(account.id, "warning", "Synthetic sync warning", true);
+  db.setAccountSyncMode(account.id, "polling");
+  db.setAccountStatus(other.id, "warning", "Second synthetic sync warning", true);
+  db.setAccountSyncMode(other.id, "idle");
+  const checks = [
+    ["GET", "/api/v1/accounts", undefined, 200],
+    ["GET", "/api/v1/settings", undefined, 200],
+    ["POST", "/api/v1/accounts", { email: "wrong", password: "", aliases: [null, "wrong"], imap: { provider: null, secure: "true" }, smtp: { host: " " } }, 400],
+    ["POST", "/api/v1/accounts", { email: "user@example.com", password: "synthetic" }, 400],
+    ["POST", "/api/v1/accounts", { email: "user@example.com", password: "synthetic", imap: { host: "imap.example.com" }, smtp: {} }, 400],
+    ["POST", "/api/v1/accounts", { email: "FIXTURE@gmail.com", password: "synthetic" }, 409],
+    ["PATCH", accountPath, { email: "OTHER@QQ.com" }, 409],
+    ["PATCH", accountPath, { aliases: ["Alias@example.com", "alias@example.com"] }, 400],
+    ["PATCH", accountPath, { aliases: ["fixture@gmail.com"] }, 400],
+    ["PATCH", accountPath, { imap: null, smtp: false, defaultSenderName: "a\nb" }, 400],
+    ["PATCH", accountPath, { ignored: true }, 400],
+    ["PATCH", "/api/v1/accounts/missing", { ignored: true }, 404],
+    ["PUT", "/api/v1/accounts/order", { accountIds: [account.id, account.id] }, 400],
+    ["PUT", "/api/v1/accounts/order", { accountIds: ["bad", "bad"] }, 400],
+    ["PUT", "/api/v1/accounts/order", { accountIds: [account.id, "bad", null] }, 400],
+    ["PUT", "/api/v1/accounts/order", { accountIds: [account.id] }, 400],
+    ["PATCH", "/api/v1/settings", { maxMessagesPerAccount: 0, pageSize: 10.5, remoteImageAllowlist: ["invalid"], defaultSenderName: null }, 400],
+    ["PATCH", "/api/v1/settings", { ignored: true }, 400],
+    ["PATCH", "/api/v1/settings", null, 400]
+  ];
+  const responses = [];
+  for (const [method, path, input, status] of checks) {
+    const payload = input === undefined ? undefined : JSON.stringify(input);
+    const response = await app.inject({ method, url: path, headers: payload === undefined ? headers : { ...headers, "content-type": "application/json" }, payload });
+    assert.equal(response.statusCode, status, response.body);
+    responses.push({ method, path, payload, status, body: response.json() });
+  }
+  return responses;
+}
+
+function verifyGoConfigAndWrite() {
+  const db = new AppDatabase(path, token);
+  try {
+    assert.deepEqual(db.raw.pragma("foreign_key_check"), []);
+    const [custom, original] = db.listAccounts();
+    assert.equal(db.listAccounts().length, 2);
+    assert.equal(custom.email, "custom@example.net");
+    assert.deepEqual(custom.imap, { provider: "custom", host: "imap.example.net", port: 143, secure: false });
+    assert.deepEqual(custom.smtp, { host: "smtp.example.net", port: 587, secure: false });
+    assert.equal(db.getAccount(custom.id).password, "  rotated-\u6388\u6743\u7801  ");
+    assert.throws(() => db.createAccount({ email: "CUSTOM@example.net", password: "duplicate", imap: custom.imap }), { code: "SQLITE_CONSTRAINT_UNIQUE" });
+    const account = db.getAccount(original.id);
+    assert.equal(account.email, "fixture@gmail.com");
+    assert.equal(account.password, "fixture-password");
+    assert.deepEqual(account.aliases, ["operations@example.net"]);
+    assert.equal(account.defaultSenderName, null);
+    assert.deepEqual(account.syncFolders, [{ path: mailboxPath, mode: "polling" }]);
+    assert.equal(original.status, "warning");
+    assert.equal(original.syncMode, "polling");
+    assert.equal(original.lastError, "Synthetic sync warning");
+    assert.equal(original.messageCount, 1);
+    assert.equal(original.unreadCount, 0);
+    assert.deepEqual(db.listMessages({ view: "all", limit: 10 }).items.map(({ id }) => id), ["node-a"]);
+    assert.deepEqual(db.getSettings(), {
+      maxMessagesPerAccount: 1, pollIntervalSeconds: 40, pageSize: 20, maxConcurrentDownloads: 3, maxAttachmentSizeMb: 100,
+      autoLoadRemoteImages: true, remoteImageAllowlist: ["gallery@example.net"], defaultSenderName: "Go sender"
+    });
+    db.updateAccount(custom.id, { aliases: ["rollback@example.net"] });
+    return { accountId: custom.id, settings: db.updateSettings({ pageSize: 55, remoteImageAllowlist: [] }).settings };
+  } finally {
+    db.close();
+  }
+}
+
 if (mode === "verify") {
   process.stdout.write(JSON.stringify(verify()));
+} else if (mode === "config-verify-and-write") {
+  process.stdout.write(JSON.stringify(verifyGoConfigAndWrite()));
 } else if (["tamper-key", "tamper-message", "tamper-path"].includes(mode)) {
   const raw = new Database(path, { fileMustExist: true });
   try {
@@ -178,7 +253,7 @@ if (mode === "verify") {
     raw.close();
   }
 } else {
-  assert.ok(["seed", "v1", "legacy-mailboxes", "wal-snapshot"].includes(mode));
+  assert.ok(["seed", "v1", "legacy-mailboxes", "wal-snapshot", "config-seed"].includes(mode));
   const fromWAL = mode === "wal-snapshot";
   const sourcePath = fromWAL ? path + ".source" : path;
   const db = new AppDatabase(sourcePath, token);
@@ -187,6 +262,7 @@ if (mode === "verify") {
     const app = await buildApp({ token, webDistPath: path + ".unused" }, { db });
     try {
       const responses = await seed(db, app);
+      if (mode === "config-seed") responses.push(...await configReference(db, app));
       if (mode === "v1" || mode === "legacy-mailboxes") useV1Schema(db);
       if (mode === "legacy-mailboxes") useLegacyMailboxSchema(db.raw);
       if (fromWAL) {

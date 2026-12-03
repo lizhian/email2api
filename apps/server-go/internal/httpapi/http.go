@@ -19,6 +19,15 @@ func New(token string, db *store.Store) http.Handler {
 	mux.HandleFunc("POST /api/v1/auth/verify", bearer(token, func(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
 	}))
+	accounts := accountRoutes{db}
+	mux.HandleFunc("GET /api/v1/accounts", bearer(token, accounts.list))
+	mux.HandleFunc("POST /api/v1/accounts", bearer(token, accounts.create))
+	mux.HandleFunc("PATCH /api/v1/accounts/{id}", bearer(token, accounts.update))
+	mux.HandleFunc("PUT /api/v1/accounts/order", bearer(token, accounts.reorder))
+	mux.HandleFunc("DELETE /api/v1/accounts/{id}", bearer(token, accounts.delete))
+	settings := settingsRoutes{db}
+	mux.HandleFunc("GET /api/v1/settings", bearer(token, settings.get))
+	mux.HandleFunc("PATCH /api/v1/settings", bearer(token, settings.update))
 	mux.HandleFunc("GET /api/v1/messages", bearer(token, func(w http.ResponseWriter, r *http.Request) {
 		query, details := parseMessageQuery(r.URL.RawQuery)
 		if len(details) != 0 {
@@ -62,7 +71,7 @@ func New(token string, db *store.Store) http.Handler {
 }
 
 func writeInternalError(w http.ResponseWriter, err error) {
-	slog.Error("read email cache", "error", err)
+	slog.Error("handle email2api request", "error", err)
 	writeError(w, http.StatusInternalServerError, "INTERNAL_ERROR", "服务器内部错误")
 }
 

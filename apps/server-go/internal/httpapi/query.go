@@ -8,9 +8,9 @@ import (
 	"strconv"
 	"strings"
 	"time"
-	"unicode"
 	"unicode/utf16"
 
+	"github.com/lizhian/email2api/apps/server-go/internal/jsstring"
 	"github.com/lizhian/email2api/apps/server-go/internal/store"
 )
 
@@ -128,10 +128,7 @@ func parseLimit(value string) (int, []string) {
 }
 
 func coercedNumber(value string) float64 {
-	value = strings.TrimFunc(value, func(r rune) bool {
-		return r == '\t' || r == '\n' || r == '\r' || r == '\v' || r == '\f' || r == '\u2028' || r == '\u2029' ||
-			r == '\ufeff' || unicode.Is(unicode.Zs, r)
-	})
+	value = jsstring.TrimSpace(value)
 	switch value {
 	case "":
 		return 0

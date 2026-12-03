@@ -61,7 +61,11 @@ func (c databaseCrypto) decrypt(blob []byte, dest any) error {
 }
 
 func (c databaseCrypto) mailboxKey(path string) string {
+	return c.fingerprint("mailbox:\x00" + path)
+}
+
+func (c databaseCrypto) fingerprint(value string) string {
 	mac := hmac.New(sha256.New, c.indexKey)
-	mac.Write([]byte("mailbox:\x00" + path))
+	mac.Write([]byte(value))
 	return hex.EncodeToString(mac.Sum(nil))
 }

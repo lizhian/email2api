@@ -9,6 +9,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"reflect"
+	"strings"
 	"testing"
 
 	"github.com/lizhian/email2api/apps/server-go/internal/httpapi"
@@ -66,6 +67,81 @@ func TestNodeDatabaseCompatibility(t *testing.T) {
 				t.Errorf("Node read settings %+v after Go", verified.Settings)
 			}
 		})
+	}
+}
+
+func TestNodeGoNodeAccountAndSettingsWrites(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "email2api.db")
+	fixture := seedNode(t, "config-seed", path)
+	db, err := store.Open(path, token, 25)
+	require(t, err)
+	server := httptest.NewServer(httpapi.New(token, db))
+	t.Cleanup(func() { server.Close(); db.Close() })
+	for _, want := range fixture.Responses {
+		if want.Method == "" {
+			continue
+		}
+		t.Run(want.Method+" "+want.Path, func(t *testing.T) {
+			body := configRequest(t, server, want.Method, want.Path, want.Payload, want.Status)
+			var got any
+			require(t, json.Unmarshal(body, &got))
+			if !reflect.DeepEqual(got, want.Body) {
+				t.Errorf("Go returned %s, Node returned %+v", body, want.Body)
+			}
+		})
+	}
+
+	const accounts = "/api/v1/accounts"
+	var initial []store.Account
+	require(t, json.Unmarshal(configRequest(t, server, "GET", accounts, "", 200), &initial))
+	if len(initial) != 2 || initial[0].Email != "fixture@gmail.com" || initial[0].MessageCount != 3 ||
+		initial[0].UnreadCount != 2 || initial[0].SyncFolderCount != 1 || initial[1].Email != "other@qq.com" {
+		t.Fatalf("unexpected accounts in Node snapshot: %+v", initial)
+	}
+	configRequest(t, server, "PATCH", accounts+"/"+initial[0].ID, `{"aliases":[" Operations@Example.net "],"defaultSenderName":null}`, 200)
+	var custom store.Account
+	body := configRequest(t, server, "POST", accounts,
+		`{"email":"CUSTOM@example.net","password":"original-secret","imap":{"provider":"custom","host":" imap.example.net ","port":143,"secure":false},
+		"smtp":{"host":"smtp.example.net","port":587,"secure":false}}`, 201)
+	require(t, json.Unmarshal(body, &custom))
+	body = configRequest(t, server, "PATCH", accounts+"/"+custom.ID, `{"password":"  rotated-\u6388\u6743\u7801  "}`, 200)
+	if strings.Contains(string(body), "password") || strings.Contains(string(body), "rotated-") {
+		t.Fatalf("public update exposed credentials: %s", body)
+	}
+	configRequest(t, server, "PATCH", "/api/v1/settings", `{"maxMessagesPerAccount":1,"pollIntervalSeconds":40,"autoLoadRemoteImages":true,
+		"remoteImageAllowlist":[" Gallery@Example.NET "],"defaultSenderName":" Go sender "}`, 200)
+	configRequest(t, server, "GET", "/api/v1/messages/node-a", "", 200)
+	configRequest(t, server, "GET", "/api/v1/messages/node-z", "", 404)
+	configRequest(t, server, "GET", "/api/v1/messages/node-junk", "", 404)
+	configRequest(t, server, "GET", "/api/v1/messages/node-old", "", 200)
+	body = configRequest(t, server, "PATCH", accounts+"/"+initial[1].ID, `{"password":"new-secret"}`, 200)
+	var reset store.Account
+	require(t, json.Unmarshal(body, &reset))
+	if reset.Status != "pending" || reset.SyncMode != nil || reset.LastError != nil || reset.LastSyncedAt == nil ||
+		!reflect.DeepEqual(reset.LastSyncedAt, initial[1].LastSyncedAt) || reset.MessageCount != 1 || reset.UnreadCount != 1 {
+		t.Fatalf("connection reset changed cached mail or last sync time: %s", body)
+	}
+	configRequest(t, server, "DELETE", accounts+"/"+initial[1].ID, "", 204)
+	configRequest(t, server, "GET", "/api/v1/messages/node-old", "", 404)
+	configRequest(t, server, "PUT", accounts+"/order", `{"accountIds":["`+custom.ID+`","`+initial[0].ID+`"]}`, 200)
+	server.Close()
+	require(t, db.Close())
+
+	var rollback struct {
+		AccountID string
+		Settings  any
+	}
+	require(t, json.Unmarshal(nodeFixture(t, "config-verify-and-write", path), &rollback))
+	if rollback.AccountID != custom.ID {
+		t.Fatalf("Node reopened account %q, want %q", rollback.AccountID, custom.ID)
+	}
+	reopened := configServer(t, path)
+	assertNodeResponse(t, reopened, nodeResponse{Path: "/api/v1/settings", Status: 200, Body: rollback.Settings})
+	body = configRequest(t, reopened, "GET", accounts, "", 200)
+	var final []store.Account
+	require(t, json.Unmarshal(body, &final))
+	if len(final) != 2 || final[0].ID != custom.ID || !reflect.DeepEqual(final[0].Aliases, []string{"rollback@example.net"}) {
+		t.Fatalf("Go did not read Node's rollback write: %s", body)
 	}
 }
 
@@ -135,9 +211,9 @@ func assertDatabaseRejected(t *testing.T, path, suppliedToken string, want error
 }
 
 type nodeResponse struct {
-	Path   string
-	Status int
-	Body   any
+	Method, Path, Payload string
+	Status                int
+	Body                  any
 }
 
 type nodeFixtureData struct {

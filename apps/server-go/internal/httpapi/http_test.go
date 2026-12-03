@@ -32,14 +32,31 @@ func TestHealthAndBearer(t *testing.T) {
 			t.Errorf("%s %s: got %d %s, want %d %s", tc.method, tc.path, status, body, tc.status, tc.body)
 		}
 	}
+	for _, route := range []struct{ method, path string }{
+		{"GET", "/accounts"}, {"POST", "/accounts"}, {"PUT", "/accounts/order"}, {"PATCH", "/accounts/id"},
+		{"DELETE", "/accounts/id"}, {"GET", "/settings"}, {"PATCH", "/settings"},
+	} {
+		status, body := request(t, server, route.method, "/api/v1"+route.path, "")
+		if status != 401 || !strings.Contains(string(body), "UNAUTHORIZED") {
+			t.Errorf("%s %s without auth: got %d %s", route.method, route.path, status, body)
+		}
+	}
 }
 
 func request(t *testing.T, server *httptest.Server, method, path, auth string) (int, []byte) {
 	t.Helper()
-	req, err := http.NewRequestWithContext(t.Context(), method, server.URL+path, nil)
+	return requestJSON(t, server, method, path, auth, "")
+}
+
+func requestJSON(t *testing.T, server *httptest.Server, method, path, auth, payload string) (int, []byte) {
+	t.Helper()
+	req, err := http.NewRequestWithContext(t.Context(), method, server.URL+path, strings.NewReader(payload))
 	require(t, err)
 	if auth != "" {
 		req.Header.Set("Authorization", auth)
+	}
+	if payload != "" {
+		req.Header.Set("Content-Type", "application/json")
 	}
 	response, err := server.Client().Do(req)
 	require(t, err)
