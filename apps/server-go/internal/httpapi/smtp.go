@@ -32,6 +32,7 @@ func (routes smtpRoutes) register(mux *http.ServeMux, token string) {
 }
 
 func (routes smtpRoutes) test(w http.ResponseWriter, r *http.Request) {
+	defer abortCanceledSMTP(r.Context())
 	account, ok := routes.account(w, r.Context(), r.PathValue("id"))
 	if !ok {
 		return
@@ -49,6 +50,7 @@ func (routes smtpRoutes) test(w http.ResponseWriter, r *http.Request) {
 
 func (routes smtpRoutes) send(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
+	defer abortCanceledSMTP(ctx)
 	settings, err := routes.db.GetSettings(ctx)
 	if err != nil {
 		if ctx.Err() == nil {
@@ -108,6 +110,13 @@ func (routes smtpRoutes) send(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, 207, result)
 	default:
 		writeJSON(w, 200, result)
+	}
+}
+
+func abortCanceledSMTP(ctx context.Context) {
+	if ctx.Err() != nil {
+		// Shutdown can cancel the request while its peer still expects a response.
+		panic(http.ErrAbortHandler)
 	}
 }
 

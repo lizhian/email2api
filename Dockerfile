@@ -1,35 +1,36 @@
-FROM node:24-bookworm-slim AS build
+FROM --platform=$BUILDPLATFORM node:24-bookworm-slim AS web
 WORKDIR /app
 
 COPY package.json package-lock.json tsconfig.base.json ./
 COPY apps/server/package.json apps/server/package.json
 COPY apps/web/package.json apps/web/package.json
 COPY packages/shared/package.json packages/shared/package.json
-RUN npm ci --no-audit --no-fund
+RUN npm ci --workspace @email2api/shared --workspace @email2api/web --include-workspace-root --no-audit --no-fund
 
-COPY apps ./apps
-COPY packages ./packages
-RUN npm run build && npm prune --omit=dev
+COPY apps/web ./apps/web
+COPY packages/shared ./packages/shared
+RUN npm run build -w @email2api/shared && npm run build -w @email2api/web
 
-FROM node:24-bookworm-slim AS runtime
-ENV NODE_ENV=production \
-    HOST=0.0.0.0 \
+FROM --platform=$BUILDPLATFORM golang:1.27-alpine AS server
+WORKDIR /src
+COPY apps/server-go/go.mod apps/server-go/go.sum ./
+RUN go mod download
+COPY apps/server-go ./
+ARG TARGETOS TARGETARCH
+RUN CGO_ENABLED=0 GOOS=$TARGETOS GOARCH=$TARGETARCH go build -trimpath -o /email2api .
+
+FROM alpine:3.24
+ENV HOST=0.0.0.0 \
     PORT=3000 \
     EMAIL2API_DATA_DIR=/data
 WORKDIR /app
 
-COPY --from=build /app/package.json /app/package-lock.json ./
-COPY --from=build /app/node_modules ./node_modules
-COPY --from=build /app/apps/server/package.json ./apps/server/package.json
-COPY --from=build /app/apps/server/dist ./apps/server/dist
-COPY --from=build /app/apps/web/dist ./apps/web/dist
-COPY --from=build /app/packages/shared/package.json ./packages/shared/package.json
-COPY --from=build /app/packages/shared/dist ./packages/shared/dist
-
-RUN mkdir -p /data && chown node:node /data
-USER node
+RUN apk add --no-cache ca-certificates && mkdir -p /data && chown 1000:1000 /data
+COPY --from=server /email2api /usr/local/bin/email2api
+COPY --from=web /app/apps/web/dist ./apps/web/dist
+USER 1000:1000
 EXPOSE 3000
 VOLUME ["/data"]
 HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
-  CMD node -e "fetch('http://127.0.0.1:3000/healthz').then(r=>{if(!r.ok)process.exit(1)}).catch(()=>process.exit(1))"
-CMD ["node", "apps/server/dist/index.js"]
+  CMD wget -q -O /dev/null "http://127.0.0.1:${PORT}/healthz"
+CMD ["/usr/local/bin/email2api"]

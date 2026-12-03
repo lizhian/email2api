@@ -214,6 +214,9 @@ type nodeResponse struct {
 	Method, Path, Payload string
 	Status                int
 	Body                  any
+	ContentType           string
+	Headers               map[string]string
+	Unauthorized          any
 }
 
 type nodeFixtureData struct {
@@ -263,10 +266,10 @@ func assertNodeResponse(t *testing.T, server *httptest.Server, want nodeResponse
 	}
 }
 
-func nodeFixture(t *testing.T, mode, path string) []byte {
+func nodeFixture(t *testing.T, mode, path string, extraEnv ...string) []byte {
 	t.Helper()
 	cmd := exec.CommandContext(t.Context(), "node", "--import", "tsx", "testdata/node-fixture.mjs", mode, path)
-	cmd.Env = append(os.Environ(), "LOG_LEVEL=silent")
+	cmd.Env = append(append(os.Environ(), "LOG_LEVEL=silent"), extraEnv...)
 	out, err := cmd.Output()
 	if err != nil {
 		if exit, ok := err.(*exec.ExitError); ok {

@@ -8,7 +8,7 @@
 - 全部、未读、垃圾箱邮件列表及安全正文查看
 - 单封已读/未读和当前账号缓存邮件全部已读
 - QQ、Gmail、iCloud、Outlook、QQ 企业邮箱、163 邮箱预设
-- 使用 Nodemailer 和 SMTP 从主邮箱或别名发送富文本邮件及附件
+- 使用 SMTP 从主邮箱或别名发送富文本邮件及附件
 - AES-256-GCM 加密邮箱凭据及邮件内容
 - 附件按需从 IMAP 流式下载，不保存附件内容
 
@@ -51,23 +51,27 @@ docker compose up -d --build
 
 ## 本地开发
 
-要求 Node.js 22 或更高版本。
+要求 Go 1.26 或更高版本及 Node.js 22 或更高版本，推荐使用 Node.js 24。
 
 ```bash
-npm install
+npm ci
 npm run build -w @email2api/shared
 EMAIL2API_TOKEN='replace-with-at-least-32-private-characters' \
 EMAIL2API_DATA_DIR="$PWD/data" \
 npm run dev
 ```
 
-管理端开发服务器为 `http://localhost:5173`，API 为 `http://localhost:3000`。
+Vite 开发服务器为 `http://localhost:5173`，Go API 为 `http://localhost:3000`。修改 Go 代码后重新运行 `npm run dev`。
 
 ```bash
 npm run typecheck
 npm test
 npm run build
 ```
+
+构建后，在仓库根目录保留相同的 Token 和数据目录环境变量，运行 `npm start`。Go 在 `http://localhost:3000` 同源提供 API 和构建后的管理端。
+
+数据库升级、Node 回滚命令和验收边界见 [Go 运行与回滚](apps/server-go/README.md)。
 
 ## 环境变量
 
@@ -78,7 +82,8 @@ npm run build
 | `PORT` | `3000` | HTTP 监听端口 |
 | `HOST` | `0.0.0.0` | HTTP 监听地址 |
 | `SYNC_INTERVAL_SECONDS` | `10` | 新数据库的无 IDLE 轮询初始值，范围 5–3600 秒；初始化后由系统设置管理 |
-| `LOG_LEVEL` | `info` | Fastify 日志等级 |
+| `LOG_LEVEL` | `info` | `trace`、`debug`、`info`、`warn`、`error`、`fatal` 或 `silent` |
+| `EMAIL2API_WEB_DIST` | `apps/web/dist` | 管理端构建目录，相对路径基于启动目录。目录包含 `index.html` 时启用静态资源和 SPA 回退 |
 
 ## HTTP API
 

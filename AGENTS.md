@@ -4,18 +4,16 @@
 
 ## 项目概览
 
-email2api 将多个 IMAP 邮箱同步到本地加密 SQLite 缓存，并通过 Fastify API 和 React 管理端提供访问能力。
+email2api 将多个 IMAP 邮箱同步到本地加密 SQLite 缓存，并通过 Go HTTP API 和 React 管理端提供访问能力。
 
-- `apps/server`：Fastify、ImapFlow、SQLite、SSE 和静态资源托管。
+- `apps/server-go`：默认 Go 服务，包含 HTTP/SSE、IMAP/SMTP、SQLite 和静态资源托管。
+- `apps/server`：Node/Fastify 兼容性对照和回滚基线。
 - `apps/web`：React 19 + Vite 管理端。
 - `packages/shared`：前后端共享类型和 API 契约。
-- `apps/server/src/account-supervisor.ts`：账号与文件夹会话生命周期、IDLE、轮询、重连和同步调度。
-- `apps/server/src/mail-sync.ts`：邮件窗口校准、MIME 正文解析和缓存变更事件。
-- `apps/server/src/imap.ts`：IMAP 服务门面及已读写操作。
 
 ## 开发约定
 
-- 使用 TypeScript 和 ESM，遵循现有模块边界与命名风格。
+- 后端使用 Go。管理端、共享契约及 Node 基线使用 TypeScript 和 ESM。遵循现有模块边界与命名风格。
 - 优先修改最小必要范围，不进行无关重构、依赖升级或格式化。
 - 共享响应结构或字段发生变化时，先更新 `packages/shared`，再同步服务端、管理端和测试。
 - 手工编辑文件使用补丁方式，保持 ASCII；只有中文文案和已有中文文件可以使用 Unicode。
@@ -24,7 +22,7 @@ email2api 将多个 IMAP 邮箱同步到本地加密 SQLite 缓存，并通过 F
 
 ## 后端关键约束
 
-- IDLE 邮箱必须保留 ImapFlow auto-IDLE；只有不支持 IDLE 的会话可以禁用 auto-IDLE，并由本服务按设置执行 STATUS 轮询。
+- 保留已配置的轮询模式，为启用且支持 IDLE 的文件夹维持独立会话。IDLE 不可用时按设置执行共享 STATUS 轮询。
 - 每个文件夹同一时间只能运行一个同步任务；并发通知通过 dirty 标记合并，不能重叠执行 IMAP 命令。
 - 不使用 `SEARCH ALL` 获取缓存窗口；根据已选邮箱的 `exists` 读取最后 N 条序列范围，并从 FETCH 结果获取 UID。
 - 完成元数据 FETCH 后才能单独读取未知邮件正文，避免嵌套 IMAP 命令死锁。
@@ -33,7 +31,7 @@ email2api 将多个 IMAP 邮箱同步到本地加密 SQLite 缓存，并通过 F
 - 不改变 Token 派生、AES-256-GCM 加密格式或现有数据库密钥校验方式，除非任务明确要求迁移方案。
 - SSE 只能发送缓存变更元数据，不能发送主题、地址、正文或凭据；关闭服务时必须先结束 SSE 长连接。
 - API 错误保持 `{ error: { code, message, details? } }`，不得向客户端返回堆栈、SQLite 错误、凭据或内部路径。
-- 附件只保存文件名，不下载、不缓存、不提供下载接口。
+- 入站附件只缓存元数据，按需从 IMAP 流式下载，遵守大小、并发与取消限制。出站附件仅在请求期间临时存放，完成或取消后清理。
 
 ## 前端关键约束
 
@@ -102,13 +100,15 @@ email2api 将多个 IMAP 邮箱同步到本地加密 SQLite 缓存，并通过 F
 
 ## 常用命令
 
-要求 Node.js 22 或更高版本。CI 使用 Node.js 24。
+要求 Go 1.26 或更高版本及 Node.js 22 或更高版本。Docker 使用 Node.js 24 构建管理端。
 
 ```bash
 npm ci
 npm run typecheck
 npm test
 npm run build
+go -C apps/server-go test -race ./...
+go -C apps/server-go vet ./...
 npm audit --omit=dev --audit-level=high
 docker build -t email2api:local .
 ```

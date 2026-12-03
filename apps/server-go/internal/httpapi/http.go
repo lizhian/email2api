@@ -7,6 +7,7 @@ import (
 	"errors"
 	"log/slog"
 	"net/http"
+	"os"
 	"strings"
 	"time"
 
@@ -21,6 +22,7 @@ type API struct {
 }
 
 type Options struct {
+	WebRoot        *os.Root
 	IMAPTLSConfig  *tls.Config
 	EventHeartbeat time.Duration
 }
@@ -93,12 +95,17 @@ func NewWithOptions(token string, db *store.Store, options Options) *API {
 		}
 		writeJSON(w, http.StatusOK, message)
 	}))
+	web := webHandler(options.WebRoot)
 	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
-		message := "资源不存在"
 		if strings.HasPrefix(r.URL.Path, "/api/") {
-			message = "接口不存在"
+			writeError(w, http.StatusNotFound, "NOT_FOUND", "接口不存在")
+			return
 		}
-		writeError(w, http.StatusNotFound, "NOT_FOUND", message)
+		if web != nil {
+			web(w, r)
+			return
+		}
+		writeError(w, http.StatusNotFound, "NOT_FOUND", "资源不存在")
 	})
 	return &API{Handler: mux, events: events, supervisor: supervisor}
 }

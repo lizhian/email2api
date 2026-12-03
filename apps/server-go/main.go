@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"log"
+	"log/slog"
 	"net"
 	"net/http"
 	"os"
@@ -20,11 +21,22 @@ import (
 )
 
 func main() {
+	startup := log.New(os.Stderr, "", 0)
+	level, ok := logLevels[env("LOG_LEVEL", "info")]
+	if !ok {
+		startup.Fatal("LOG_LEVEL must be trace, debug, info, warn, error, fatal or silent")
+	}
+	slog.SetDefault(slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: level})))
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 	if err := run(ctx); err != nil {
-		log.Fatal(err)
+		startup.Fatal(err)
 	}
+}
+
+var logLevels = map[string]slog.Level{
+	"trace": -8, "debug": slog.LevelDebug, "info": slog.LevelInfo,
+	"warn": slog.LevelWarn, "error": slog.LevelError, "fatal": 12, "silent": 100,
 }
 
 func run(ctx context.Context) error {
@@ -47,22 +59,29 @@ func run(ctx context.Context) error {
 	}
 	defer db.Close()
 
+	// API-only startup is supported when the frontend is unavailable.
+	webRoot, _ := os.OpenRoot(filepath.Clean(env("EMAIL2API_WEB_DIST", "apps/web/dist")))
+	if webRoot != nil {
+		defer webRoot.Close()
+	}
+
 	addr := net.JoinHostPort(env("HOST", "0.0.0.0"), strconv.Itoa(port))
 	listener, err := net.Listen("tcp", addr)
 	if err != nil {
 		return err
 	}
-	api := httpapi.New(token, db)
+	api := httpapi.NewWithOptions(token, db, httpapi.Options{WebRoot: webRoot})
 	defer api.Close()
 	api.Start()
 	server := &http.Server{
 		Handler:           api,
+		BaseContext:       func(net.Listener) context.Context { return ctx },
 		ReadHeaderTimeout: 5 * time.Second,
 		IdleTimeout:       60 * time.Second,
 	}
 	served := make(chan error, 1)
 	go func() { served <- server.Serve(listener) }()
-	log.Printf("email2api listening on %s", listener.Addr())
+	slog.Info("email2api listening", "address", listener.Addr())
 	select {
 	case err := <-served:
 		return err

@@ -412,6 +412,48 @@ func TestSMTPCancelClosesConnectionAndRemovesUpload(t *testing.T) {
 	assertSMTPTempClean(t, temp)
 }
 
+func TestSMTPServerCancellationClosesHTTPWithoutSuccess(t *testing.T) {
+	started := make(chan struct{})
+	port := loopbackIMAP(t, nil, func(conn net.Conn) {
+		var greeting [1]byte
+		if _, err := io.ReadFull(conn, greeting[:]); err == nil {
+			close(started)
+			_, _ = io.Copy(io.Discard, conn)
+		}
+	})
+	setup, id := smtpHTTPServer(t, nil, port, true)
+	base, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	server := httptest.NewUnstartedServer(setup.Config.Handler)
+	server.Config.BaseContext = func(net.Listener) context.Context { return base }
+	server.Start()
+	defer server.Close()
+
+	ctx, stop := context.WithTimeout(t.Context(), 5*time.Second)
+	defer stop()
+	req, err := http.NewRequestWithContext(ctx, "POST", server.URL+"/api/v1/accounts/"+id+"/smtp/test", nil)
+	require(t, err)
+	req.Header.Set("Authorization", "Bearer "+token)
+	done := make(chan error, 1)
+	go func() {
+		resp, err := server.Client().Do(req)
+		if resp != nil {
+			_ = resp.Body.Close()
+			err = fmt.Errorf("unexpected HTTP status after SMTP cancellation: %d", resp.StatusCode)
+		}
+		done <- err
+	}()
+	select {
+	case <-started:
+	case <-ctx.Done():
+		t.Fatal("SMTP connection did not start")
+	}
+	cancel()
+	if err := <-done; !errors.Is(err, io.EOF) {
+		t.Fatalf("expected the HTTP connection to close, got %v", err)
+	}
+}
+
 func assertSMTPTempClean(t *testing.T, temp string) {
 	t.Helper()
 	left, err := filepath.Glob(filepath.Join(temp, "email2api-send-*"))

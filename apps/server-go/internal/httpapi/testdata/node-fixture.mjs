@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { copyFileSync } from "node:fs";
+import { setTimeout as delay } from "node:timers/promises";
 import Database from "better-sqlite3";
 import { AppDatabase } from "../../../../server/src/database.ts";
 import { buildApp } from "../../../../server/src/app.ts";
@@ -202,6 +203,89 @@ async function configReference(db, app) {
   return responses;
 }
 
+async function runtimeReference(db, app) {
+  const [account, other] = db.listAccounts();
+  const localIMAP = { provider: "custom", host: "127.0.0.1", port: Number(process.env.EMAIL2API_TEST_IMAP_PORT), secure: true };
+  const localSMTP = { host: "127.0.0.1", port: Number(process.env.EMAIL2API_TEST_SMTP_PORT), secure: true };
+  db.updateAccount(account.id, { imap: localIMAP, smtp: localSMTP });
+  db.updateAccount(other.id, { imap: localIMAP, smtp: localSMTP });
+  await db.raw.backup(path + ".go");
+
+  const accountPath = "/accounts/" + account.id;
+  const upload = JSON.stringify({ accountId: account.id, fromAddress: account.email, to: ["recipient@example.test"], subject: "Fixture", html: "<p>Fixture</p>" });
+  const multipart = "--fixture\r\nContent-Disposition: form-data; name=\"message\"\r\n\r\n" + upload + "\r\n--fixture--\r\n";
+  const checks = [
+    ["POST", "/auth/verify", 200],
+    ["GET", "/accounts", 200],
+    ["PUT", "/accounts/order", 200, { accountIds: [other.id, account.id] }],
+    ["PATCH", accountPath, 200, { defaultSenderName: " Sender " }],
+    ["POST", accountPath + "/test", 200],
+    ["GET", accountPath + "/mailboxes", 200],
+    ["PUT", accountPath + "/sync-folders", 200, { folders: [{ path: "Receipts", mode: "polling" }] }],
+    ["POST", accountPath + "/smtp/test", 502],
+    ["POST", "/messages/send", 502, multipart, "multipart/form-data; boundary=fixture"],
+    ["GET", "/messages?limit=1", 200],
+    ["GET", "/messages/node-old", 200],
+    ["GET", "/messages/node-old/attachments/missing", 404],
+    ["PATCH", "/messages/missing/read", 404, { read: true }],
+    ["POST", "/accounts/missing/messages/read-all", 404],
+    ["GET", "/settings", 200],
+    ["PATCH", "/settings", 200, { pageSize: 42, remoteImageAllowlist: [" Gallery@Example.test "] }],
+    ["POST", "/accounts", 201, { email: "new@example.test", password: "fixture-password", imap: localIMAP }],
+    ["DELETE", "/accounts/" + other.id, 204],
+    ["POST", accountPath + "/sync", 202],
+  ];
+  const eventsPath = "/api/v1/events?accountId=" + account.id;
+  const responses = [await runtimeEvents(app, eventsPath)];
+  for (const [method, route, status, input, contentType = input === undefined ? undefined : "application/json"] of checks) {
+    const path = "/api/v1" + route;
+    const payload = input === undefined || typeof input === "string" ? input : JSON.stringify(input);
+    const unauthorized = await app.inject({ method, url: path });
+    assert.equal(unauthorized.statusCode, 401, path);
+    const response = await app.inject({ method, url: path, headers: contentType ? { ...headers, "content-type": contentType } : headers, payload });
+    assert.equal(response.statusCode, status, method + " " + path + " " + response.body);
+    const body = status === 204 ? null : response.json();
+    responses.push({ method, path, payload, contentType, status, body, unauthorized: unauthorized.json() });
+  }
+  // Let the fixture connections finish failing before ImapFlow cancels them on close.
+  const deadline = Date.now() + 5000;
+  for (;;) {
+    const response = await app.inject({ method: "GET", url: "/api/v1/accounts", headers });
+    if (response.json().every(({ status }) => status !== "connecting" && status !== "pending")) break;
+    assert.ok(Date.now() < deadline, "loopback account workers did not settle");
+    await delay(10);
+  }
+  return responses;
+}
+
+async function runtimeEvents(app, path) {
+  const method = "GET";
+  const denied = await app.inject({ method, url: path });
+  assert.equal(denied.statusCode, 401);
+  const url = await app.listen({ host: "127.0.0.1", port: 0 });
+  const response = await fetch(url + path, { headers, signal: AbortSignal.timeout(5000) });
+  assert.equal(response.status, 200);
+  const reader = response.body.pipeThrough(new TextDecoderStream()).getReader();
+  let frames = "";
+  try {
+    while (!frames.includes(": ping\n\n")) {
+      const { value, done } = await reader.read();
+      assert.ok(!done, "SSE reached EOF before the heartbeat");
+      frames += value;
+    }
+  } finally {
+    await reader.cancel();
+  }
+  const ready = /^id: ([0-9a-f-]{36}):[1-9]\d*\nevent: ready\ndata: (.+)\n\n: ping\n\n/.exec(frames);
+  assert.ok(ready, frames);
+  const data = JSON.parse(ready[2]);
+  assert.equal(new Date(data.serverTime).toISOString(), data.serverTime);
+  data.serverTime = "<time>";
+  return { method, path, status: response.status, body: data, unauthorized: denied.json(), headers: Object.fromEntries(
+    ["content-type", "cache-control", "connection", "x-accel-buffering"].map((header) => [header, response.headers.get(header)])
+  ) };
+}
+
 function verifyGoConfigAndWrite() {
   const db = new AppDatabase(path, token);
   try {
@@ -268,23 +352,27 @@ if (mode === "verify") {
     raw.close();
   }
 } else {
-  assert.ok(["seed", "v1", "legacy-mailboxes", "wal-snapshot", "config-seed"].includes(mode));
+  assert.ok(["seed", "v1", "legacy-mailboxes", "wal-snapshot", "config-seed", "runtime-parity"].includes(mode));
   const fromWAL = mode === "wal-snapshot";
   const sourcePath = fromWAL ? path + ".source" : path;
   const db = new AppDatabase(sourcePath, token);
   try {
     // Start with an empty account list so the Node reference never connects to IMAP.
-    const app = await buildApp({ token, webDistPath: path + ".unused" }, { db });
+    const app = await buildApp({ token, webDistPath: path + ".unused" }, { db, eventHeartbeatMs: 15 });
     try {
       const responses = await seed(db, app);
-      if (mode === "config-seed") responses.push(...await configReference(db, app));
-      if (mode === "v1" || mode === "legacy-mailboxes") useV1Schema(db);
-      if (mode === "legacy-mailboxes") useLegacyMailboxSchema(db.raw);
-      if (fromWAL) {
-        copyFileSync(sourcePath, path);
-        copyFileSync(sourcePath + "-wal", path + "-wal");
+      if (mode === "runtime-parity") {
+        process.stdout.write(JSON.stringify({ responses: await runtimeReference(db, app) }));
+      } else {
+        if (mode === "config-seed") responses.push(...await configReference(db, app));
+        if (mode === "v1" || mode === "legacy-mailboxes") useV1Schema(db);
+        if (mode === "legacy-mailboxes") useLegacyMailboxSchema(db.raw);
+        if (fromWAL) {
+          copyFileSync(sourcePath, path);
+          copyFileSync(sourcePath + "-wal", path + "-wal");
+        }
+        process.stdout.write(JSON.stringify({ responses, data: snapshot(db.raw) }));
       }
-      process.stdout.write(JSON.stringify({ responses, data: snapshot(db.raw) }));
     } finally {
       await app.close();
     }

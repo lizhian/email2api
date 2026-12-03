@@ -6,6 +6,7 @@ services:
     environment:
       EMAIL2API_TOKEN: ${EMAIL2API_TOKEN:?EMAIL2API_TOKEN must be at least 32 characters}
       SYNC_INTERVAL_SECONDS: ${SYNC_INTERVAL_SECONDS:-10}
+      LOG_LEVEL: ${LOG_LEVEL:-info}
       PORT: 3000
     ports:
       - "${EMAIL2API_PORT:-3000}:3000"

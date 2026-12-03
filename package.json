@@ -8,11 +8,12 @@
     "packages/*"
   ],
   "scripts": {
-    "build": "npm run build -w @email2api/shared && npm run build -w @email2api/web && npm run build -w @email2api/server",
-    "dev": "concurrently -n server,web -c blue,green \"npm run dev -w @email2api/server\" \"npm run dev -w @email2api/web\"",
+    "build": "npm run build -w @email2api/shared && npm run build -w @email2api/web && npm run build:server",
+    "build:server": "go -C apps/server-go build -o ../../dist/email2api .",
+    "dev": "npm run build:server && concurrently -k -n server,web -c blue,green \"./dist/email2api\" \"npm run dev -w @email2api/web\"",
     "test": "npm run test -w @email2api/server && npm run test -w @email2api/web",
     "typecheck": "npm run typecheck -w @email2api/shared && npm run typecheck -w @email2api/server && npm run typecheck -w @email2api/web",
-    "start": "npm run start -w @email2api/server"
+    "start": "./dist/email2api"
   },
   "devDependencies": {
     "concurrently": "^9.2.1",
