@@ -6,7 +6,6 @@ import (
 	"errors"
 	"net/http"
 	"slices"
-	"sync"
 	"time"
 
 	"github.com/emersion/go-imap/v2/imapclient"
@@ -15,27 +14,15 @@ import (
 )
 
 type imapRoutes struct {
-	db      *store.Store
-	events  *events
-	options imapclient.Options
-	ctx     context.Context
-	cancel  context.CancelFunc
-	mu      sync.Mutex
-	active  map[string]struct{}
-	workers sync.WaitGroup
-	slots   chan struct{}
-}
-
-func (a *imapRoutes) close() {
-	a.mu.Lock()
-	a.cancel()
-	a.mu.Unlock()
-	a.workers.Wait()
+	db         *store.Store
+	events     *events
+	options    imapclient.Options
+	supervisor *accountSupervisor
 }
 
 func (a *imapRoutes) requestContext(r *http.Request) (context.Context, func()) {
 	ctx, cancel := context.WithTimeout(r.Context(), 30*time.Second)
-	stop := context.AfterFunc(a.ctx, cancel)
+	stop := context.AfterFunc(a.supervisor.ctx, cancel)
 	return ctx, func() {
 		stop()
 		cancel()
@@ -134,13 +121,19 @@ func (a *imapRoutes) updateFolders(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
+	a.supervisor.lifecycle.Lock()
+	active := a.supervisor.stopAccount(account.ID)
 	result, changes, err := a.db.UpdateSyncFolders(ctx, account, folders)
+	if err == nil {
+		a.events.messages(changes)
+	}
+	if active || (err == nil && a.supervisor.started) {
+		a.supervisor.startAccount(account.ID)
+	}
+	a.supervisor.lifecycle.Unlock()
 	if errors.Is(err, store.ErrSyncConfigChanged) {
 		writeError(w, 502, "IMAP_SYNC_FOLDER_UPDATE_FAILED", "同步文件夹保存失败")
 		return
-	}
-	if err == nil {
-		a.events.messages(changes)
 	}
 	writeConfigResult(w, 200, result, err)
 }
@@ -185,64 +178,21 @@ func parseSyncFolders(v *configValidation, raw json.RawMessage) []store.SyncFold
 }
 
 func (a *imapRoutes) sync(w http.ResponseWriter, r *http.Request) {
+	s := a.supervisor
+	s.lifecycle.Lock()
 	account, err := a.db.GetStoredAccount(r.Context(), r.PathValue("id"))
 	if err != nil {
+		s.lifecycle.Unlock()
 		writeConfigResult(w, 202, nil, err)
 		return
 	}
-	a.mu.Lock()
-	defer a.mu.Unlock()
-	if a.ctx.Err() != nil {
+	worker := s.startAccount(account.ID)
+	if worker == nil {
+		s.lifecycle.Unlock()
 		writeError(w, 503, "INTERNAL_ERROR", "服务器正在关闭")
 		return
 	}
-	if _, running := a.active[account.ID]; running {
-		writeJSON(w, 202, map[string]string{"status": "running"})
-		return
-	}
-	a.active[account.ID] = struct{}{}
-	a.workers.Add(1)
-	go a.run(account)
-	writeJSON(w, 202, map[string]string{"status": "started"})
-}
-
-func (a *imapRoutes) run(account store.StoredAccount) {
-	defer a.workers.Done()
-	var final *store.AccountSyncState
-	defer func() {
-		a.mu.Lock()
-		defer a.mu.Unlock()
-		delete(a.active, account.ID)
-		if final != nil {
-			a.events.account(*final)
-		}
-	}()
-	ctx, cancel := context.WithTimeout(a.ctx, 2*time.Minute)
-	defer cancel()
-	select {
-	case a.slots <- struct{}{}:
-		defer func() { <-a.slots }()
-	case <-ctx.Done():
-		return
-	}
-	state, err := a.db.SetAccountSyncState(ctx, account, "connecting", nil, "", false)
-	if err != nil {
-		return
-	}
-	a.events.account(state)
-	result, syncErr := imapmail.SyncAccount(ctx, a.db, account, &a.options)
-	a.events.messages(result.Changes)
-
-	status := "connected"
-	if result.Warning {
-		status = "warning"
-	} else if syncErr != nil {
-		status = "error"
-	}
-	finish, stop := context.WithTimeout(a.ctx, 5*time.Second)
-	defer stop()
-	state, err = a.db.SetAccountSyncState(finish, account, status, result.Mode, result.Problem, syncErr == nil)
-	if err == nil {
-		final = &state
-	}
+	status := worker.trigger()
+	s.lifecycle.Unlock()
+	writeJSON(w, 202, map[string]string{"status": status})
 }

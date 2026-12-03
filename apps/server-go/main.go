@@ -54,6 +54,7 @@ func run(ctx context.Context) error {
 	}
 	api := httpapi.New(token, db)
 	defer api.Close()
+	api.Start()
 	server := &http.Server{
 		Handler:           api,
 		ReadHeaderTimeout: 5 * time.Second,

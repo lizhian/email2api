@@ -8,8 +8,9 @@ import (
 )
 
 type settingsRoutes struct {
-	db     *store.Store
-	events *events
+	db         *store.Store
+	events     *events
+	supervisor *accountSupervisor
 }
 
 func (s settingsRoutes) get(w http.ResponseWriter, r *http.Request) {
@@ -65,6 +66,9 @@ func (s settingsRoutes) update(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	result, err := s.db.UpdateSettings(r.Context(), update)
+	if err == nil && result.PreviousPollIntervalSeconds != result.Settings.PollIntervalSeconds {
+		s.supervisor.pollChanged()
+	}
 	if err == nil {
 		for _, removed := range result.Deleted {
 			s.events.messages([]store.MessageChange{{AccountID: removed.AccountID, Folder: removed.Folder, DeletedIDs: removed.IDs}})

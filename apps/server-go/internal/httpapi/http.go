@@ -1,7 +1,6 @@
 package httpapi
 
 import (
-	"context"
 	"crypto/subtle"
 	"crypto/tls"
 	"encoding/json"
@@ -17,8 +16,8 @@ import (
 
 type API struct {
 	http.Handler
-	events *events
-	imap   *imapRoutes
+	events     *events
+	supervisor *accountSupervisor
 }
 
 type Options struct {
@@ -33,9 +32,9 @@ func New(token string, db *store.Store) *API {
 func NewWithOptions(token string, db *store.Store, options Options) *API {
 	mux := http.NewServeMux()
 	events := newEvents(options.EventHeartbeat)
-	ctx, cancel := context.WithCancel(context.Background())
-	imap := &imapRoutes{db: db, events: events, ctx: ctx, cancel: cancel, active: make(map[string]struct{}),
-		options: imapclient.Options{TLSConfig: options.IMAPTLSConfig}, slots: make(chan struct{}, 4)}
+	imapOptions := imapclient.Options{TLSConfig: options.IMAPTLSConfig}
+	supervisor := newAccountSupervisor(db, events, imapOptions)
+	imap := &imapRoutes{db: db, events: events, supervisor: supervisor, options: imapOptions}
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
 	})
@@ -43,7 +42,7 @@ func NewWithOptions(token string, db *store.Store, options Options) *API {
 		writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
 	}))
 	smtpRoutes{db: db}.register(mux, token)
-	accounts := accountRoutes{db, events}
+	accounts := accountRoutes{db: db, events: events, supervisor: supervisor}
 	mux.HandleFunc("GET /api/v1/accounts", bearer(token, accounts.list))
 	mux.HandleFunc("POST /api/v1/accounts", bearer(token, accounts.create))
 	mux.HandleFunc("PATCH /api/v1/accounts/{id}", bearer(token, accounts.update))
@@ -54,7 +53,7 @@ func NewWithOptions(token string, db *store.Store, options Options) *API {
 	mux.HandleFunc("PUT /api/v1/accounts/{id}/sync-folders", bearer(token, imap.updateFolders))
 	mux.HandleFunc("POST /api/v1/accounts/{id}/sync", bearer(token, imap.sync))
 	mux.HandleFunc("GET /api/v1/events", bearer(token, events.stream))
-	settings := settingsRoutes{db, events}
+	settings := settingsRoutes{db: db, events: events, supervisor: supervisor}
 	mux.HandleFunc("GET /api/v1/settings", bearer(token, settings.get))
 	mux.HandleFunc("PATCH /api/v1/settings", bearer(token, settings.update))
 	mux.HandleFunc("GET /api/v1/messages", bearer(token, func(w http.ResponseWriter, r *http.Request) {
@@ -96,12 +95,17 @@ func NewWithOptions(token string, db *store.Store, options Options) *API {
 		}
 		writeError(w, http.StatusNotFound, "NOT_FOUND", message)
 	})
-	return &API{Handler: mux, events: events, imap: imap}
+	return &API{Handler: mux, events: events, supervisor: supervisor}
+}
+
+// Start begins background synchronization for saved and newly created accounts.
+func (a *API) Start() {
+	a.supervisor.start()
 }
 
 func (a *API) Close() {
 	a.events.close()
-	a.imap.close()
+	a.supervisor.close()
 }
 
 func writeInternalError(w http.ResponseWriter, err error) {

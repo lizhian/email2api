@@ -100,7 +100,7 @@ func (w MailboxWindow) Folder() string {
 	return "inbox"
 }
 
-func (s *Store) SaveMailboxWindows(ctx context.Context, expected StoredAccount, windows []MailboxWindow, completeDiscovery bool) ([]MessageChange, error) {
+func (s *Store) SaveMailboxWindow(ctx context.Context, expected StoredAccount, window MailboxWindow) ([]MessageChange, error) {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return nil, err
@@ -111,27 +111,24 @@ func (s *Store) SaveMailboxWindows(ctx context.Context, expected StoredAccount, 
 		return nil, err
 	}
 	var changes []MessageChange
-	for _, window := range windows {
-		if err := s.saveMailbox(ctx, tx, account, window, &changes); err != nil {
-			return nil, err
-		}
+	if err := s.saveMailbox(ctx, tx, account, window, &changes); err != nil {
+		return nil, err
 	}
-	if completeDiscovery {
-		// A confirmed system path replacement must remove the previous path's rows.
+	if window.Kind == "inbox" || window.Kind == "junk" {
+		// Replace an old system path only after the new window has succeeded.
 		var stale []string
-		rows, err := tx.QueryContext(ctx, `SELECT mailbox_key, kind FROM folders WHERE account_id = ? AND kind IN ('inbox', 'junk')`, account.ID)
+		rows, err := tx.QueryContext(ctx, `SELECT mailbox_key FROM folders WHERE account_id = ? AND kind = ? AND mailbox_key != ?`,
+			account.ID, window.Kind, s.crypto.mailboxKey(window.Path))
 		if err != nil {
 			return nil, err
 		}
 		for rows.Next() {
-			var key, kind string
-			if err := rows.Scan(&key, &kind); err != nil {
+			var key string
+			if err := rows.Scan(&key); err != nil {
 				rows.Close()
 				return nil, err
 			}
-			if !slices.ContainsFunc(windows, func(w MailboxWindow) bool { return w.Kind == kind && s.crypto.mailboxKey(w.Path) == key }) {
-				stale = append(stale, key)
-			}
+			stale = append(stale, key)
 		}
 		rows.Close()
 		if err := rows.Err(); err != nil {

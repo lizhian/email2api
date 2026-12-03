@@ -4,32 +4,27 @@ import (
 	"cmp"
 	"context"
 	"slices"
-	"strings"
 )
 
 const retentionOrder = "display_time DESC, folder_kind ASC, mailbox_key ASC, uid DESC"
 
-func (s *Store) PlanRetention(ctx context.Context, account string, windows []MailboxWindow, completeDiscovery bool, limit int) error {
+func (s *Store) PlanRetention(ctx context.Context, account string, window MailboxWindow, limit int) error {
 	type candidate struct {
 		date, folder, key string
 		uid               uint32
 		incoming          *IncomingMessage
 	}
 	var candidates []candidate
-	args := []any{account}
-	where := "account_id = ? AND mailbox_key NOT IN (" + strings.Repeat("?,", len(windows)) + "'')"
-	for i := range windows {
-		window := &windows[i]
-		key, folder := s.crypto.mailboxKey(window.Path), window.Folder()
-		args = append(args, key)
-		for j := range window.Messages {
-			message := &window.Messages[j]
-			candidates = append(candidates, candidate{message.DisplayTime, folder, key, message.UID, message})
-		}
+	key, folder := s.crypto.mailboxKey(window.Path), window.Folder()
+	args := []any{account, key}
+	where := "account_id = ? AND mailbox_key != ?"
+	for i := range window.Messages {
+		message := &window.Messages[i]
+		candidates = append(candidates, candidate{message.DisplayTime, folder, key, message.UID, message})
 	}
-	if completeDiscovery {
-		where += " AND mailbox_key NOT IN (SELECT mailbox_key FROM folders WHERE account_id = ? AND kind IN ('inbox', 'junk'))"
-		args = append(args, account)
+	if window.Kind == "inbox" || window.Kind == "junk" {
+		where += " AND mailbox_key NOT IN (SELECT mailbox_key FROM folders WHERE account_id = ? AND kind = ?)"
+		args = append(args, account, window.Kind)
 	}
 	rows, err := s.db.QueryContext(ctx, `SELECT display_time, folder_kind, mailbox_key, uid FROM messages WHERE `+where+
 		" ORDER BY "+retentionOrder+" LIMIT ?", append(args, limit)...)

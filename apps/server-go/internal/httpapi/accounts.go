@@ -9,8 +9,9 @@ import (
 )
 
 type accountRoutes struct {
-	db     *store.Store
-	events *events
+	db         *store.Store
+	events     *events
+	supervisor *accountSupervisor
 }
 
 func (a accountRoutes) list(w http.ResponseWriter, r *http.Request) {
@@ -33,7 +34,12 @@ func (a accountRoutes) create(w http.ResponseWriter, r *http.Request) {
 	if !v.valid(w) {
 		return
 	}
+	a.supervisor.lifecycle.Lock()
 	account, err := a.db.CreateAccount(r.Context(), *email, *password, input)
+	if err == nil && a.supervisor.started {
+		a.supervisor.startAccount(account.ID)
+	}
+	a.supervisor.lifecycle.Unlock()
 	writeConfigResult(w, 201, account, err)
 }
 
@@ -62,10 +68,15 @@ func (a accountRoutes) update(w http.ResponseWriter, r *http.Request) {
 		v.valid(w)
 		return
 	}
+	a.supervisor.lifecycle.Lock()
 	result, err := a.db.UpdateAccount(r.Context(), id, email, password, input)
 	if err == nil {
 		a.events.messages(result.Reclassified)
+		if result.RestartIMAP {
+			a.supervisor.restartAccount(id)
+		}
 	}
+	a.supervisor.lifecycle.Unlock()
 	writeConfigResult(w, 200, result.Account, err)
 }
 
@@ -103,7 +114,15 @@ func (a accountRoutes) reorder(w http.ResponseWriter, r *http.Request) {
 }
 
 func (a accountRoutes) delete(w http.ResponseWriter, r *http.Request) {
-	writeConfigResult(w, 204, nil, a.db.DeleteAccount(r.Context(), r.PathValue("id")))
+	id := r.PathValue("id")
+	a.supervisor.lifecycle.Lock()
+	active := a.supervisor.stopAccount(id)
+	err := a.db.DeleteAccount(r.Context(), id)
+	if active && err != nil && !errors.Is(err, store.ErrAccountNotFound) {
+		a.supervisor.startAccount(id)
+	}
+	a.supervisor.lifecycle.Unlock()
+	writeConfigResult(w, 204, nil, err)
 }
 
 func parseAccountOptions(v *configValidation, fields configObject) store.AccountOptions {

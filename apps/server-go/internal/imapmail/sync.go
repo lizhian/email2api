@@ -48,8 +48,7 @@ func SyncSelected(ctx context.Context, db *store.Store, client *imapclient.Clien
 	if err != nil {
 		return nil, err
 	}
-	windows := []store.MailboxWindow{metadata.window}
-	if err := db.PlanRetention(ctx, account.ID, windows, false, limit); err != nil {
+	if err := db.PlanRetention(ctx, account.ID, metadata.window, limit); err != nil {
 		return nil, err
 	}
 	budget = maxStagedBodyBytes
@@ -59,7 +58,7 @@ func SyncSelected(ctx context.Context, db *store.Store, client *imapclient.Clien
 	if !sameSelection(client, box.Path, selected.NumMessages) {
 		return nil, errIncompleteFetch
 	}
-	return db.SaveMailboxWindows(ctx, account, windows, false)
+	return db.SaveMailboxWindow(ctx, account, metadata.window)
 }
 
 func readWindow(ctx context.Context, db *store.Store, client *imapclient.Client, accountID string,

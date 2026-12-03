@@ -100,6 +100,23 @@ func (s *Store) ListAccounts(ctx context.Context) ([]Account, error) {
 	return s.listAccounts(ctx, s.db)
 }
 
+func (s *Store) ListAccountIDs(ctx context.Context) ([]string, error) {
+	rows, err := s.db.QueryContext(ctx, "SELECT id FROM accounts ORDER BY sort_order, created_at, id")
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var ids []string
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		ids = append(ids, id)
+	}
+	return ids, rows.Err()
+}
+
 func (s *Store) listAccounts(ctx context.Context, db accountReader) ([]Account, error) {
 	rows, err := db.QueryContext(ctx, publicAccountSelect+" ORDER BY sort_order, created_at, id")
 	if err != nil {

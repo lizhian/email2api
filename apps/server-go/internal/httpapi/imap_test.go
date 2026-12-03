@@ -102,6 +102,17 @@ func TestManualIMAPSyncAndEvents(t *testing.T) {
 				}
 				selected = true
 				reply = fmt.Sprintf("* %d EXISTS\r\n* OK [UIDVALIDITY %d] generation\r\n* OK [UIDNEXT 100] next UID\r\n%s OK [READ-ONLY] selected\r\n", count, validity, tag)
+			case "IDLE":
+				if _, err := io.WriteString(conn, "+ idling\r\n"); err != nil {
+					return
+				}
+				if done, err := read.ReadString('\n'); err != nil {
+					return
+				} else if done != "DONE\r\n" {
+					t.Errorf("overlapping IDLE command: %q", done)
+					return
+				}
+				reply = tag + " OK idle ended\r\n"
 			case "FETCH":
 				if !selected || !strings.Contains(command, "BODY.PEEK[HEADER.FIELDS") {
 					t.Errorf("unexpected metadata FETCH: %s", command)
@@ -120,7 +131,10 @@ func TestManualIMAPSyncAndEvents(t *testing.T) {
 						t.Errorf("expected a sequence window of 2:4, got %s", args)
 					}
 					if step == 0 {
-						started <- struct{}{}
+						select {
+						case started <- struct{}{}:
+						default:
+						}
 						select {
 						case <-release:
 						case <-t.Context().Done():
@@ -149,12 +163,12 @@ func TestManualIMAPSyncAndEvents(t *testing.T) {
 					t.Errorf("fetched a body again for a cached UID: %q", args)
 					return
 				}
-				if strings.Contains(args, "FETCH 41 ") || !strings.HasSuffix(args, "(UID BODY.PEEK[1] BODY.PEEK[2.1] BODY.PEEK[2.2])") {
+				if !strings.HasSuffix(args, "(UID BODY.PEEK[1] BODY.PEEK[2.1] BODY.PEEK[2.2])") {
 					t.Errorf("unexpected body FETCH: %q", args)
 					return
 				}
 				fields := strings.Fields(args)
-				seq := map[string]int{"42": 3, "43": 4, "99": 1}[fields[1]]
+				seq := map[string]int{"41": 2, "42": 3, "43": 4, "99": 1}[fields[1]]
 				if seq == 0 {
 					t.Errorf("unexpected UID %s", fields[1])
 					return
@@ -209,7 +223,7 @@ func TestManualIMAPSyncAndEvents(t *testing.T) {
 	start := func(want string) {
 		t.Helper()
 		body := configRequest(t, server, "POST", path+"/sync", "", 202)
-		if strings.TrimSpace(string(body)) != fmt.Sprintf(`{"status":%q}`, want) {
+		if want != "" && strings.TrimSpace(string(body)) != fmt.Sprintf(`{"status":%q}`, want) {
 			t.Fatalf("sync trigger: %s", body)
 		}
 	}
@@ -291,7 +305,12 @@ func TestManualIMAPSyncAndEvents(t *testing.T) {
 	}
 	for _, failed := range []int32{1, 2, 3} {
 		phase.Store(failed)
-		start("started")
+		if failed == 3 {
+			// Changing credentials restarts account discovery and drains the old sessions.
+			configRequest(t, server, "PATCH", path, `{"password":"fixture-password"}`, 200)
+		} else {
+			start("")
+		}
 		wait("error")
 		if got := list("all"); !slices.Equal(got, inbox) {
 			t.Fatalf("failure %d modified inbox: %+v", failed, got)
@@ -301,7 +320,6 @@ func TestManualIMAPSyncAndEvents(t *testing.T) {
 		}
 	}
 	phase.Store(4)
-	start("started")
 	wait("connected")
 	newInbox, newJunk := list("all"), list("junk")
 	if len(newInbox) != 3 || len(newJunk) != 1 || newInbox[0].ID == inbox[0].ID || newJunk[0].ID == junk[0].ID {
@@ -309,7 +327,7 @@ func TestManualIMAPSyncAndEvents(t *testing.T) {
 	}
 	configRequest(t, server, "GET", msgPath, "", 404)
 	phase.Store(6)
-	start("started")
+	configRequest(t, server, "PATCH", path, `{"password":"fixture-password"}`, 200)
 	awaitFrame(t, stream, "event: messages.changed", newInbox[1].ID, `"updatedIds":["`)
 	wait("warning")
 	if found := list("all"); len(found) != 3 || found[1].ID != newInbox[1].ID || !found[1].Read {
@@ -329,7 +347,7 @@ func TestManualIMAPSyncAndEvents(t *testing.T) {
 	// Restore a three-message window before blocking a live sync on the IMAP socket.
 	configRequest(t, server, "PATCH", "/api/v1/settings", `{"maxMessagesPerAccount":3}`, 200)
 	phase.Store(5)
-	start("started")
+	start("")
 	select {
 	case <-hanging:
 	case <-time.After(3 * time.Second):
