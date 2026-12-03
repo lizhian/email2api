@@ -1,0 +1,591 @@
+package httpapi_test
+
+import (
+	"bufio"
+	"context"
+	"crypto/tls"
+	"crypto/x509"
+	"encoding/base64"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"path/filepath"
+	"reflect"
+	"slices"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/lizhian/email2api/apps/server-go/internal/httpapi"
+	"github.com/lizhian/email2api/apps/server-go/internal/store"
+)
+
+func TestIMAPRoutesRequireBearer(t *testing.T) {
+	server := httptest.NewServer(httpapi.New(token, nil))
+	defer server.Close()
+	for _, route := range []struct{ method, path string }{
+		{"POST", "/accounts/id/test"}, {"POST", "/accounts/id/sync"},
+		{"GET", "/accounts/id/mailboxes"}, {"PUT", "/accounts/id/sync-folders"}, {"GET", "/events"},
+	} {
+		status, body := request(t, server, route.method, "/api/v1"+route.path, "")
+		if status != http.StatusUnauthorized || !strings.Contains(string(body), "UNAUTHORIZED") {
+			t.Errorf("%s %s without auth: %d %s", route.method, route.path, status, body)
+		}
+	}
+}
+
+func TestManualIMAPSyncAndEvents(t *testing.T) {
+	tlsConfig, roots := loopbackTLS()
+	var phase atomic.Int32
+	started := make(chan struct{}, 1)
+	release := make(chan struct{})
+	hanging := make(chan struct{}, 1)
+	hangClosed := make(chan struct{}, 1)
+	port := loopbackIMAP(t, tlsConfig, func(conn net.Conn) {
+		mailbox := ""
+		selected := false
+		read := bufio.NewReader(conn)
+		if _, err := io.WriteString(conn, "* OK [CAPABILITY IMAP4rev1 IDLE] fixture\r\n"); err != nil {
+			return
+		}
+		for {
+			line, err := read.ReadString('\n')
+			if err != nil {
+				return
+			}
+			tag, command, _ := strings.Cut(strings.TrimSpace(line), " ")
+			operation, args, _ := strings.Cut(command, " ")
+			step := phase.Load()
+			reply := ""
+			switch operation {
+			case "LOGIN":
+				if command != `LOGIN "local@example.test" "fixture-password"` {
+					t.Errorf("unexpected local LOGIN: %q", command)
+					return
+				}
+				reply = tag + " OK [CAPABILITY IMAP4rev1 IDLE] logged in\r\n"
+			case "LIST":
+				spam := "Spam"
+				if step >= 4 {
+					spam = "Spam-2"
+				}
+				reply = "* LIST () \"/\" INBOX\r\n" + fmt.Sprintf("* LIST (\\Junk) \"/\" %s\r\n", spam) +
+					"* LIST (\\Sent) \"/\" Sent\r\n"
+				if step != 6 {
+					reply += "* LIST (\\Noselect) \"/\" Work\r\n* LIST () \"/\" Work/Receipts\r\n"
+				}
+				if step == 3 {
+					reply += tag + " NO temporary LIST failure\r\n"
+				} else {
+					reply += tag + " OK listed\r\n"
+				}
+			case "EXAMINE":
+				mailbox = strings.Trim(args, "\"")
+				count := 0
+				switch mailbox {
+				case "INBOX":
+					count = 4
+				case "Spam", "Spam-2":
+					count = 1
+				case "Work/Receipts":
+				default:
+					t.Errorf("unexpected mailbox selected: %q", mailbox)
+				}
+				validity := 7
+				if step > 0 && mailbox == "INBOX" {
+					validity = 8
+				}
+				selected = true
+				reply = fmt.Sprintf("* %d EXISTS\r\n* OK [UIDVALIDITY %d] generation\r\n* OK [UIDNEXT 100] next UID\r\n%s OK [READ-ONLY] selected\r\n", count, validity, tag)
+			case "FETCH":
+				if !selected || !strings.Contains(command, "BODY.PEEK[HEADER.FIELDS") {
+					t.Errorf("unexpected metadata FETCH: %s", command)
+					return
+				}
+				headers := "BODY[" + strings.SplitN(command, "BODY.PEEK[", 2)[1]
+				headers = strings.TrimSuffix(headers, ")")
+				if mailbox == "INBOX" {
+					if step == 5 {
+						hanging <- struct{}{}
+						_, _ = read.ReadByte()
+						hangClosed <- struct{}{}
+						return
+					}
+					if !strings.HasPrefix(args, "2:4 ") {
+						t.Errorf("expected a sequence window of 2:4, got %s", args)
+					}
+					if step == 0 {
+						started <- struct{}{}
+						select {
+						case <-release:
+						case <-t.Context().Done():
+							return
+						}
+					}
+					reply = fixtureMetadata(2, 41, "02 Nov 2026", headers, false)
+					if step != 1 {
+						reply += fixtureMetadata(3, 42, "03 Nov 2026", headers, false)
+						reply += fixtureMetadata(4, 43, "04 Nov 2026", headers, true)
+					}
+					if step == 6 {
+						reply = strings.Replace(reply, "UID 42 FLAGS ()", "UID 42 FLAGS (\\Seen)", 1)
+					}
+				} else {
+					if !strings.HasPrefix(args, "1 ") {
+						t.Errorf("unexpected junk sequence window: %s", args)
+					}
+					reply = fixtureMetadata(1, 99, "02 Nov 2026", headers, false)
+					// Tie with inbox UID 41 would favor inbox. The later time keeps junk.
+					reply = strings.ReplaceAll(reply, "12:00:00", "13:00:00")
+				}
+				reply += tag + " OK metadata\r\n"
+			case "UID":
+				if step == 6 {
+					t.Errorf("fetched a body again for a cached UID: %q", args)
+					return
+				}
+				if strings.Contains(args, "FETCH 41 ") || !strings.HasSuffix(args, "(UID BODY.PEEK[1] BODY.PEEK[2.1] BODY.PEEK[2.2])") {
+					t.Errorf("unexpected body FETCH: %q", args)
+					return
+				}
+				fields := strings.Fields(args)
+				seq := map[string]int{"42": 3, "43": 4, "99": 1}[fields[1]]
+				if seq == 0 {
+					t.Errorf("unexpected UID %s", fields[1])
+					return
+				}
+				reply = fmt.Sprintf("* %d FETCH (UID %s ", seq, fields[1]) +
+					fixtureLiteral("1", "Caf=E9 verification code: AB12CD") + " " + fixtureLiteral("2.1", fixtureHTML)
+				if step != 2 || fields[1] != "43" {
+					reply += " " + fixtureLiteral("2.2", "iVBORw0KGgo=")
+				}
+				reply += ")\r\n" + tag + " OK body\r\n"
+			default:
+				t.Errorf("unexpected IMAP command: %q", command)
+				return
+			}
+			if _, err := io.WriteString(conn, reply); err != nil {
+				return
+			}
+		}
+	})
+
+	pathDB := filepath.Join(t.TempDir(), "test.db")
+	api, server, closeService := imapHTTP(t, roots, pathDB)
+	id := createIMAPAccount(t, server, port, true)
+	path := "/api/v1/accounts/" + id
+	configRequest(t, server, "POST", path+"/test", "", 200)
+	configRequest(t, server, "PATCH", "/api/v1/settings", `{"maxMessagesPerAccount":3}`, 200)
+	for _, payload := range []string{
+		`{"folders":[{"path":"INBOX","mode":"idle"}]}`,
+		`{"folders":[{"path":"Work/Receipts","mode":"idle"},{"path":"Work/Receipts","mode":"polling"}]}`,
+	} {
+		configRequest(t, server, "PUT", path+"/sync-folders", payload, 400)
+	}
+	configRequest(t, server, "PUT", path+"/sync-folders", `{"folders":[{"path":" Work/Receipts ","mode":"polling"}]}`, 200)
+	boxes := string(configRequest(t, server, "GET", path+"/mailboxes", "", 200))
+	for _, want := range []string{`"path":"INBOX"`, `"path":"Spam"`, `"name":"Receipts","depth":1`, `"selectedMode":"polling"`} {
+		if !strings.Contains(boxes, want) {
+			t.Fatalf("missing %q in %s", want, boxes)
+		}
+	}
+	if strings.Contains(boxes, `"path":"Sent"`) || strings.Contains(boxes, `"path":"Work"`) {
+		t.Fatalf("unselectable mailbox exposed: %s", boxes)
+	}
+	configRequest(t, server, "GET", "/api/v1/events?accountId=bad", "", 400)
+
+	stream, stop := openEvents(t, server, id)
+	defer stop()
+	unrelated, stopUnrelated := openEvents(t, server, "b0af3313-c17c-45e7-a707-fcd2495a6cc0")
+	defer stopUnrelated()
+	if got := frame(t, unrelated); got != ": ping\n" {
+		t.Fatalf("heartbeat: %q", got)
+	}
+	start := func(want string) {
+		t.Helper()
+		body := configRequest(t, server, "POST", path+"/sync", "", 202)
+		if strings.TrimSpace(string(body)) != fmt.Sprintf(`{"status":%q}`, want) {
+			t.Fatalf("sync trigger: %s", body)
+		}
+	}
+	wait := func(status string) {
+		t.Helper()
+		awaitFrame(t, stream, "event: account.changed", `"status":"`+status+`"`)
+	}
+	start("started")
+	select {
+	case <-started:
+	case <-time.After(3 * time.Second):
+		t.Fatal("manual sync did not reach FETCH")
+	}
+	start("running")
+	close(release)
+	wait("connecting")
+	added := awaitFrame(t, stream, "event: messages.changed", `"folder":"inbox"`)
+	if strings.Contains(added, "example.test") || strings.Contains(added, "subject") {
+		t.Fatalf("event exposed message content: %s", added)
+	}
+	wait("connected")
+	for range 6 {
+		if got := frame(t, unrelated); got != ": ping\n" {
+			t.Fatalf("account filter leaked event: %s", got)
+		}
+	}
+	stopUnrelated()
+
+	type summary struct {
+		ID, Subject          string
+		Read, HasAttachments bool
+	}
+	list := func(view string) []summary {
+		t.Helper()
+		body := configRequest(t, server, "GET", "/api/v1/messages?accountId="+id+"&view="+view, "", 200)
+		var page struct{ Items []summary }
+		require(t, json.Unmarshal(body, &page))
+		return page.Items
+	}
+	inbox, junk := list("all"), list("junk")
+	if len(inbox) != 3 || len(junk) != 1 || !inbox[0].Read || !inbox[0].HasAttachments || inbox[0].Subject != "Café receipt 43" {
+		t.Fatalf("unexpected inbox/junk: %+v / %+v", inbox, junk)
+	}
+	msgPath := "/api/v1/messages/" + inbox[0].ID
+	detail := configRequest(t, server, "GET", msgPath, "", 200)
+	var message struct {
+		HTML, Text, VerificationCode, UnsubscribeURL, ForwardedVia string
+		Attachments                                                []struct {
+			ID, Filename, ContentType string
+			Size                      int
+		}
+	}
+	require(t, json.Unmarshal(detail, &message))
+	if message.Text != "Café verification code: AB12CD" || message.VerificationCode != "AB12CD" ||
+		message.UnsubscribeURL != "https://example.test/leave" || message.ForwardedVia != "relay@example.test" {
+		t.Fatalf("unexpected MIME/classification: %s", detail)
+	}
+	if len(message.Attachments) != 1 || message.Attachments[0].Filename != "facture.pdf" ||
+		message.Attachments[0].Size != 513 || message.Attachments[0].ContentType != "application/pdf" || message.Attachments[0].ID == "" {
+		t.Fatalf("attachment metadata: %+v", message.Attachments)
+	}
+	for _, want := range []string{`data-safe-href="https://example.test/leave"`, `data-remote-src="https://images.example.test/p.png"`,
+		`src="data:image/png;base64,iVBORw0KGgo="`, "background-image:url(data:image/png;base64,iVBORw0KGgo=)", "<style>"} {
+		if !strings.Contains(message.HTML, want) {
+			t.Errorf("safe HTML missing %q: %s", want, message.HTML)
+		}
+	}
+	for _, forbidden := range []string{"javascript", "untrusted", "onerror", "data:image/svg", "evil.example", "<script", "@import"} {
+		if strings.Contains(message.HTML, forbidden) {
+			t.Errorf("unsafe HTML contains %q: %s", forbidden, message.HTML)
+		}
+	}
+
+	configRequest(t, server, "PATCH", path, `{"aliases":["route@example.test","relay@example.test"]}`, 200)
+	awaitFrame(t, stream, "event: messages.changed", inbox[0].ID, `"updatedIds":["`)
+	after := configRequest(t, server, "GET", msgPath, "", 200)
+	if strings.Contains(string(after), `"forwarded"`) || !strings.Contains(string(after), `"forwardedVia":null`) {
+		t.Fatalf("alias reclassification: %s", after)
+	}
+	for _, failed := range []int32{1, 2, 3} {
+		phase.Store(failed)
+		start("started")
+		wait("error")
+		if got := list("all"); !slices.Equal(got, inbox) {
+			t.Fatalf("failure %d modified inbox: %+v", failed, got)
+		}
+		if got := list("junk"); !slices.Equal(got, junk) {
+			t.Fatalf("failure %d modified junk: %+v", failed, got)
+		}
+	}
+	phase.Store(4)
+	start("started")
+	wait("connected")
+	newInbox, newJunk := list("all"), list("junk")
+	if len(newInbox) != 3 || len(newJunk) != 1 || newInbox[0].ID == inbox[0].ID || newJunk[0].ID == junk[0].ID {
+		t.Fatalf("UIDVALIDITY and mailbox move did not replace cached IDs: %+v / %+v", newInbox, newJunk)
+	}
+	configRequest(t, server, "GET", msgPath, "", 404)
+	phase.Store(6)
+	start("started")
+	awaitFrame(t, stream, "event: messages.changed", newInbox[1].ID, `"updatedIds":["`)
+	wait("warning")
+	if found := list("all"); len(found) != 3 || found[1].ID != newInbox[1].ID || !found[1].Read {
+		t.Fatalf("metadata-only sync failed to update read state: %+v", found)
+	}
+	boxes = string(configRequest(t, server, "GET", path+"/mailboxes", "", 200))
+	if !strings.Contains(boxes, `"available":false,"selectedMode":"polling"`) {
+		t.Fatalf("missing saved folder was not reported: %s", boxes)
+	}
+	configRequest(t, server, "PATCH", "/api/v1/settings", `{"maxMessagesPerAccount":1}`, 200)
+	awaitFrame(t, stream, "event: messages.changed", `"deletedIds":["`)
+	if len(list("all")) != 1 || len(list("junk")) != 0 {
+		t.Fatal("account retention did not apply")
+	}
+	finalDetail := configRequest(t, server, "GET", "/api/v1/messages/"+newInbox[0].ID, "", 200)
+
+	// Restore a three-message window before blocking a live sync on the IMAP socket.
+	configRequest(t, server, "PATCH", "/api/v1/settings", `{"maxMessagesPerAccount":3}`, 200)
+	phase.Store(5)
+	start("started")
+	select {
+	case <-hanging:
+	case <-time.After(3 * time.Second):
+		t.Fatal("sync did not open the hanging FETCH")
+	}
+	api.Close()
+	select {
+	case <-hangClosed:
+	case <-time.After(3 * time.Second):
+		t.Fatal("shutdown left the IMAP socket open")
+	}
+	for {
+		if _, err := stream.ReadString('\n'); err != nil {
+			if err != io.EOF {
+				t.Fatalf("SSE shutdown: %v", err)
+			}
+			break
+		}
+	}
+	closeService()
+	var nodeDetail, goDetail any
+	require(t, json.Unmarshal(finalDetail, &goDetail))
+	require(t, json.Unmarshal(nodeFixture(t, "read-synced", pathDB), &nodeDetail))
+	if !reflect.DeepEqual(nodeDetail, goDetail) {
+		t.Fatal("Node returned different message detail after reopening Go's cache")
+	}
+}
+
+const fixtureHTML = `<html><head><title>untrusted</title><style>.hero{width:32px}</style></head><body><script>untrusted()</script>
+    <div class="hero" style="background-image:url(cid:LOGO@example.test)">Hello</div><img src="cid:LOGO@example.test" onerror="untrusted()">
+    <img src="https://images.example.test/p.png"><img src="cid:svg@example.test"><img src="data:image/svg+xml,untrusted">
+    <img data-remote-src="https://evil.example/p"><a data-safe-href="https://evil.example/a">forged</a>
+    <a href="javascript:untrusted()">bad</a><div style="background-image:image-set('https://evil.example/img')">unsafe CSS</div>
+    <div style="background-image:url(https://evil.example/img)">remote CSS</div>
+    <p>To unsubscribe <a href="https://example.test/leave">click here</a></p></body></html>`
+
+func fixtureMetadata(seq, uid int, date, header string, seen bool) string {
+	flags, forwarding := "", "\r\n"
+	if seen {
+		flags, forwarding = "\\Seen", "Resent-Sender: Relay <relay@example.test>\r\n\r\n"
+	}
+	structure := `(("TEXT" "PLAIN" ("CHARSET" "iso-8859-1") NIL NIL "QUOTED-PRINTABLE" 34 1 NIL NIL)
+(("TEXT" "HTML" ("CHARSET" "UTF-8") NIL NIL "8BIT" 900 1 NIL NIL)
+("IMAGE" "PNG" NIL "<LOGO@example.test>" NIL "BASE64" 12 NIL ("INLINE" ("FILENAME" "logo.png")))
+("IMAGE" "SVG+XML" NIL "<svg@example.test>" NIL "8BIT" 10 NIL ("INLINE" NIL)) "RELATED" NIL NIL)
+("APPLICATION" "PDF" NIL NIL NIL "BASE64" 513 NIL ("ATTACHMENT" ("FILENAME" "facture.pdf"))) "MIXED" NIL NIL)`
+	structure = strings.ReplaceAll(structure, "\n", "")
+	return fmt.Sprintf(`* %d FETCH (UID %d FLAGS (%s) INTERNALDATE "%s 12:00:00 +0000" ENVELOPE ("%s 12:00:00 +0000" "=?UTF-8?Q?Caf=C3=A9_receipt_%d?=" (("Sender" NIL "sender" "example.test")) NIL NIL ((NIL NIL "route" "example.test")) NIL NIL NIL NIL) BODYSTRUCTURE %s %s {%d}`+"\r\n%s)\r\n",
+		seq, uid, flags, strings.ReplaceAll(date, " ", "-"), date, uid, structure, header, len(forwarding), forwarding)
+}
+
+func fixtureLiteral(part, data string) string {
+	return fmt.Sprintf("BODY[%s] {%d}\r\n%s", part, len(data), data)
+}
+
+func TestIMAPConnectionRequiresVerifiedTLS(t *testing.T) {
+	tlsConfig, roots := loopbackTLS()
+	for _, scenario := range []struct {
+		name            string
+		trust, startTLS bool
+		status          int
+	}{
+		{"STARTTLS with provider ID and PLAIN auth", true, true, 200},
+		{"untrusted STARTTLS certificate", false, true, 502},
+		{"STARTTLS unavailable", true, false, 502},
+	} {
+		t.Run(scenario.name, func(t *testing.T) {
+			var authenticated atomic.Bool
+			port := loopbackIMAP(t, nil, func(conn net.Conn) {
+				send := func(reply string) bool {
+					_, err := io.WriteString(conn, reply)
+					return err == nil
+				}
+				if !send("* OK [CAPABILITY IMAP4rev1 STARTTLS] fixture\r\n") {
+					return
+				}
+				read := bufio.NewReader(conn)
+				line, err := read.ReadString('\n')
+				if err != nil {
+					return
+				}
+				tag, command, _ := strings.Cut(strings.TrimSpace(line), " ")
+				if command != "STARTTLS" {
+					t.Errorf("received %q before TLS", command)
+					return
+				}
+				if !scenario.startTLS {
+					send(tag + " NO TLS not available\r\n")
+					if line, err := read.ReadString('\n'); err == nil {
+						t.Errorf("received %q after STARTTLS refusal", line)
+					}
+					return
+				}
+				if !send(tag + " OK upgrade\r\n") {
+					return
+				}
+				secure := tls.Server(conn, tlsConfig)
+				if err := secure.Handshake(); err != nil {
+					if scenario.trust {
+						t.Errorf("TLS handshake: %v", err)
+					}
+					return
+				}
+				conn, read = secure, bufio.NewReader(secure)
+				const caps = "IMAP4rev1 ID LOGINDISABLED AUTH=PLAIN SASL-IR"
+				identified := false
+				for {
+					line, err := read.ReadString('\n')
+					if err != nil {
+						return
+					}
+					tag, command, _ := strings.Cut(strings.TrimSpace(line), " ")
+					switch {
+					case command == "CAPABILITY":
+						send("* CAPABILITY " + caps + "\r\n" + tag + " OK capability\r\n")
+					case command == `ID ("name" "email2api")`:
+						identified = true
+						send(`* ID ("name" "fixture")` + "\r\n" + tag + " OK ID\r\n")
+					case strings.HasPrefix(command, "AUTHENTICATE PLAIN "):
+						secret := base64.StdEncoding.EncodeToString([]byte("\x00local@example.test\x00fixture-password"))
+						if !identified || strings.TrimPrefix(command, "AUTHENTICATE PLAIN ") != secret {
+							t.Errorf("incorrect provider identification or PLAIN credentials")
+							return
+						}
+						authenticated.Store(true)
+						send(tag + " OK [CAPABILITY IMAP4rev1 ID] authenticated\r\n")
+					default:
+						t.Errorf("unexpected IMAP command after STARTTLS: %q", command)
+						return
+					}
+				}
+			})
+			trustedRoots := x509.NewCertPool()
+			if scenario.trust {
+				trustedRoots = roots
+			}
+			_, server, _ := imapHTTP(t, trustedRoots, filepath.Join(t.TempDir(), "test.db"))
+			id := createIMAPAccount(t, server, port, false)
+			body := configRequest(t, server, "POST", "/api/v1/accounts/"+id+"/test", "", scenario.status)
+			if authenticated.Load() != (scenario.status == 200) {
+				t.Fatalf("unexpected authentication after TLS: %s", body)
+			}
+			if scenario.status == 502 && !strings.Contains(string(body), "IMAP_CONNECTION_FAILED") {
+				t.Fatalf("IMAP TLS error response: %s", body)
+			}
+		})
+	}
+}
+
+func loopbackTLS() (*tls.Config, *x509.CertPool) {
+	fixture := httptest.NewTLSServer(http.NotFoundHandler())
+	defer fixture.Close()
+	roots := x509.NewCertPool()
+	roots.AddCert(fixture.Certificate())
+	return &tls.Config{Certificates: fixture.TLS.Certificates}, roots
+}
+
+func loopbackIMAP(t *testing.T, config *tls.Config, serve func(net.Conn)) int {
+	t.Helper()
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	require(t, err)
+	if config != nil {
+		listener = tls.NewListener(listener, config)
+	}
+	var connections sync.WaitGroup
+	closed := make(chan struct{})
+	go func() {
+		defer close(closed)
+		for {
+			conn, err := listener.Accept()
+			if err != nil {
+				return
+			}
+			connections.Go(func() {
+				defer conn.Close()
+				_ = conn.SetDeadline(time.Now().Add(10 * time.Second))
+				serve(conn)
+			})
+		}
+	}()
+	t.Cleanup(func() {
+		_ = listener.Close()
+		<-closed
+		connections.Wait()
+	})
+	return listener.Addr().(*net.TCPAddr).Port
+}
+
+func imapHTTP(t *testing.T, roots *x509.CertPool, path string) (*httpapi.API, *httptest.Server, func()) {
+	t.Helper()
+	db, err := store.Open(path, token, 10)
+	require(t, err)
+	api := httpapi.NewWithOptions(token, db, httpapi.Options{IMAPTLSConfig: &tls.Config{RootCAs: roots}, EventHeartbeat: 15 * time.Millisecond})
+	server := httptest.NewServer(api)
+	closeService := sync.OnceFunc(func() {
+		api.Close()
+		server.Close()
+		require(t, db.Close())
+	})
+	t.Cleanup(closeService)
+	return api, server, closeService
+}
+
+func createIMAPAccount(t *testing.T, server *httptest.Server, port int, secure bool) string {
+	t.Helper()
+	payload := fmt.Sprintf(`{"email":"local@example.test","password":"fixture-password","imap":{"provider":"163","host":"127.0.0.1","port":%d,"secure":%t}}`, port, secure)
+	var account struct{ ID string }
+	require(t, json.Unmarshal(configRequest(t, server, "POST", "/api/v1/accounts", payload, 201), &account))
+	return account.ID
+}
+
+func openEvents(t *testing.T, server *httptest.Server, account string) (*bufio.Reader, func()) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(t.Context(), 12*time.Second)
+	req, err := http.NewRequestWithContext(ctx, "GET", server.URL+"/api/v1/events?accountId="+account, nil)
+	require(t, err)
+	req.Header.Set("Authorization", "Bearer "+token)
+	res, err := server.Client().Do(req)
+	if err != nil {
+		cancel()
+		t.Fatal(err)
+	}
+	stop := func() { cancel(); _ = res.Body.Close() }
+	t.Cleanup(stop)
+	if res.StatusCode != 200 || res.Header.Get("Content-Type") != "text/event-stream; charset=utf-8" || res.Header.Get("X-Accel-Buffering") != "no" {
+		t.Fatalf("invalid SSE response: %d %v", res.StatusCode, res.Header)
+	}
+	reader := bufio.NewReader(res.Body)
+	awaitFrame(t, reader, "id: ", "event: ready", `"serverTime":`)
+	return reader, stop
+}
+
+func frame(t *testing.T, stream *bufio.Reader) string {
+	t.Helper()
+	var result strings.Builder
+	for {
+		line, err := stream.ReadString('\n')
+		require(t, err)
+		if line == "\n" {
+			return result.String()
+		}
+		result.WriteString(line)
+	}
+}
+
+func awaitFrame(t *testing.T, stream *bufio.Reader, pieces ...string) string {
+	t.Helper()
+	for {
+		got := frame(t, stream)
+		if strings.Contains(got, "event: account.changed") && !slices.Contains(pieces, "event: account.changed") &&
+			strings.Contains(got, `"status":"error"`) {
+			t.Fatalf("account failed while waiting for %v: %s", pieces, got)
+		}
+		if slices.ContainsFunc(pieces, func(want string) bool { return !strings.Contains(got, want) }) {
+			continue
+		}
+		return got
+	}
+}

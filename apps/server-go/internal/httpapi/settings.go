@@ -7,7 +7,10 @@ import (
 	"github.com/lizhian/email2api/apps/server-go/internal/store"
 )
 
-type settingsRoutes struct{ db *store.Store }
+type settingsRoutes struct {
+	db     *store.Store
+	events *events
+}
 
 func (s settingsRoutes) get(w http.ResponseWriter, r *http.Request) {
 	settings, err := s.db.GetSettings(r.Context())
@@ -62,5 +65,10 @@ func (s settingsRoutes) update(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	result, err := s.db.UpdateSettings(r.Context(), update)
+	if err == nil {
+		for _, removed := range result.Deleted {
+			s.events.messages([]store.MessageChange{{AccountID: removed.AccountID, Folder: removed.Folder, DeletedIDs: removed.IDs}})
+		}
+	}
 	writeConfigResult(w, 200, result.Settings, err)
 }

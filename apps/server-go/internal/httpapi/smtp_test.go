@@ -525,7 +525,7 @@ func smtpHTTPServer(t *testing.T, roots *x509.CertPool, port int, secure bool) (
 	db, err := store.Open(filepath.Join(t.TempDir(), "email2api.db"), token, 25)
 	require(t, err)
 	t.Cleanup(func() { require(t, db.Close()) })
-	server := httptest.NewServer(httpapi.SMTPHandlerWithRoots(token, db, roots))
+	server := httptest.NewServer(httpapi.SMTPHandlerWithRoots(t, token, db, roots))
 	t.Cleanup(server.Close)
 	id := createSMTPAccount(t, server, fmt.Sprintf(`{"email":"mail@example.test","password":"fixture-secret","aliases":["alias@example.test"],"defaultSenderName":"Account Sender","imap":{"host":"imap.example.test"},"smtp":{"host":"127.0.0.1","port":%d,"secure":%t}}`, port, secure))
 	return server, id

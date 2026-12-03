@@ -8,7 +8,10 @@ import (
 	"github.com/lizhian/email2api/apps/server-go/internal/store"
 )
 
-type accountRoutes struct{ db *store.Store }
+type accountRoutes struct {
+	db     *store.Store
+	events *events
+}
 
 func (a accountRoutes) list(w http.ResponseWriter, r *http.Request) {
 	accounts, err := a.db.ListAccounts(r.Context())
@@ -60,6 +63,9 @@ func (a accountRoutes) update(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	result, err := a.db.UpdateAccount(r.Context(), id, email, password, input)
+	if err == nil {
+		a.events.messages(result.Reclassified)
+	}
 	writeConfigResult(w, 200, result.Account, err)
 }
 

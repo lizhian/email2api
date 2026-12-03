@@ -238,6 +238,21 @@ function verifyGoConfigAndWrite() {
 
 if (mode === "verify") {
   process.stdout.write(JSON.stringify(verify()));
+} else if (mode === "read-synced") {
+  const db = new AppDatabase(path, token);
+  try {
+    const [summary] = db.listMessages({ view: "all", limit: 10 }).items;
+    const detail = db.getMessage(summary.id);
+    const transport = db.getAttachmentTransport(summary.id, detail.attachments[0].id);
+    assert.equal(transport.mailboxPath, "INBOX");
+    assert.equal(transport.uid, 43);
+    assert.equal(transport.uidValidity, "8");
+    assert.equal(transport.attachment.part, "3");
+    assert.equal(transport.attachment.encoding, "base64");
+    process.stdout.write(JSON.stringify(detail));
+  } finally {
+    db.close();
+  }
 } else if (mode === "config-verify-and-write") {
   process.stdout.write(JSON.stringify(verifyGoConfigAndWrite()));
 } else if (["tamper-key", "tamper-message", "tamper-path"].includes(mode)) {
