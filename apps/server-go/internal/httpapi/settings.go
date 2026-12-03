@@ -1,16 +1,19 @@
 package httpapi
 
 import (
+	"context"
 	"encoding/json"
 	"net/http"
+	"time"
 
 	"github.com/lizhian/email2api/apps/server-go/internal/store"
 )
 
 type settingsRoutes struct {
-	db         *store.Store
-	events     *events
-	supervisor *accountSupervisor
+	db              *store.Store
+	events          *events
+	supervisor      *accountSupervisor
+	downloadLimiter *downloadLimiter
 }
 
 func (s settingsRoutes) get(w http.ResponseWriter, r *http.Request) {
@@ -68,6 +71,11 @@ func (s settingsRoutes) update(w http.ResponseWriter, r *http.Request) {
 	result, err := s.db.UpdateSettings(r.Context(), update)
 	if err == nil && result.PreviousPollIntervalSeconds != result.Settings.PollIntervalSeconds {
 		s.supervisor.pollChanged()
+	}
+	if err == nil && update.MaxConcurrentDownloads != nil {
+		ctx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), 5*time.Second)
+		s.downloadLimiter.refresh(ctx)
+		cancel()
 	}
 	if err == nil {
 		for _, removed := range result.Deleted {

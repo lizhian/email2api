@@ -157,17 +157,15 @@ func (s *folderSession) syncFolders(ctx context.Context, cancel context.CancelFu
 		if err != nil {
 			return err
 		}
-		// Retention is account-wide; keep planning, saving, and publishing in order.
-		select {
-		case a.syncSlot <- struct{}{}:
-		case <-work.Done():
-			return work.Err()
+		unlock, err := a.supervisor.lockMailboxUpdate(work, a.id)
+		if err != nil {
+			return err
 		}
 		changes, err := imapmail.SyncSelected(work, a.supervisor.db, client, a.account, box, selected, settings.MaxMessagesPerAccount)
 		if err == nil {
 			a.supervisor.events.messages(changes)
 		}
-		<-a.syncSlot
+		unlock()
 		if err != nil {
 			return err
 		}

@@ -26,6 +26,9 @@ type accountSupervisor struct {
 	accounts  map[string]*accountWorker
 	workers   sync.WaitGroup
 
+	mailboxMu      sync.Mutex
+	mailboxUpdates map[string]chan struct{}
+
 	pollMu   sync.Mutex
 	pollWake chan struct{}
 }
@@ -33,7 +36,7 @@ type accountSupervisor struct {
 func newAccountSupervisor(db *store.Store, events *events, options imapclient.Options) *accountSupervisor {
 	ctx, cancel := context.WithCancel(context.Background())
 	return &accountSupervisor{db: db, events: events, options: options, ctx: ctx, cancel: cancel,
-		accounts: make(map[string]*accountWorker), pollWake: make(chan struct{})}
+		accounts: make(map[string]*accountWorker), mailboxUpdates: make(map[string]chan struct{}), pollWake: make(chan struct{})}
 }
 
 func (s *accountSupervisor) start() {
@@ -66,6 +69,31 @@ func (s *accountSupervisor) close() {
 	s.workers.Wait()
 }
 
+// Serialize reads of IMAP flags with STORE and keep account-wide retention in order.
+func (s *accountSupervisor) lockMailboxUpdate(ctx context.Context, accountID string) (func(), error) {
+	for ctx.Err() == nil {
+		s.mailboxMu.Lock()
+		active := s.mailboxUpdates[accountID]
+		if active == nil {
+			active = make(chan struct{})
+			s.mailboxUpdates[accountID] = active
+			s.mailboxMu.Unlock()
+			return func() {
+				s.mailboxMu.Lock()
+				delete(s.mailboxUpdates, accountID)
+				close(active)
+				s.mailboxMu.Unlock()
+			}, nil
+		}
+		s.mailboxMu.Unlock()
+		select {
+		case <-active:
+		case <-ctx.Done():
+		}
+	}
+	return nil, ctx.Err()
+}
+
 // Account lifecycle methods run with lifecycle held.
 func (s *accountSupervisor) startAccount(id string) *accountWorker {
 	if s.ctx.Err() != nil {
@@ -75,8 +103,7 @@ func (s *accountSupervisor) startAccount(id string) *accountWorker {
 		return account
 	}
 	ctx, cancel := context.WithCancel(s.ctx)
-	a := &accountWorker{supervisor: s, id: id, ctx: ctx, cancel: cancel, done: make(chan struct{}),
-		syncSlot: make(chan struct{}, 1)}
+	a := &accountWorker{supervisor: s, id: id, ctx: ctx, cancel: cancel, done: make(chan struct{})}
 	s.accounts[id] = a
 	s.workers.Go(a.run)
 	return a
@@ -120,7 +147,6 @@ type accountWorker struct {
 	cancel     context.CancelFunc
 	done       chan struct{}
 	account    store.StoredAccount
-	syncSlot   chan struct{}
 
 	mu       sync.Mutex
 	sessions []*folderSession

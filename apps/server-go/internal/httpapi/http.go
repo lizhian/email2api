@@ -52,8 +52,13 @@ func NewWithOptions(token string, db *store.Store, options Options) *API {
 	mux.HandleFunc("GET /api/v1/accounts/{id}/mailboxes", bearer(token, imap.mailboxes))
 	mux.HandleFunc("PUT /api/v1/accounts/{id}/sync-folders", bearer(token, imap.updateFolders))
 	mux.HandleFunc("POST /api/v1/accounts/{id}/sync", bearer(token, imap.sync))
+	downloads := &downloadLimiter{db: db}
+	actions := &mailActionRoutes{imapRoutes: imap, downloads: downloads}
+	mux.HandleFunc("PATCH /api/v1/messages/{id}/read", bearer(token, actions.markRead))
+	mux.HandleFunc("POST /api/v1/accounts/{id}/messages/read-all", bearer(token, actions.markAllRead))
+	mux.HandleFunc("GET /api/v1/messages/{id}/attachments/{attachmentId}", bearer(token, actions.downloadAttachment))
 	mux.HandleFunc("GET /api/v1/events", bearer(token, events.stream))
-	settings := settingsRoutes{db: db, events: events, supervisor: supervisor}
+	settings := settingsRoutes{db: db, events: events, supervisor: supervisor, downloadLimiter: downloads}
 	mux.HandleFunc("GET /api/v1/settings", bearer(token, settings.get))
 	mux.HandleFunc("PATCH /api/v1/settings", bearer(token, settings.update))
 	mux.HandleFunc("GET /api/v1/messages", bearer(token, func(w http.ResponseWriter, r *http.Request) {
