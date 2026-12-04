@@ -1,6 +1,6 @@
 # email2api
 
-将多个 IMAP 邮箱同步到本地加密 SQLite 缓存，并通过 Bearer Token API 和紧凑管理页面统一管理。
+将多个 IMAP 邮箱同步到本地加密缓存，通过 Bearer Token API 和管理页面统一管理。内嵌 PocketBase 管理缓存集合，并提供独立的数据库管理后台。
 
 ## 功能
 
@@ -23,8 +23,10 @@ docker run -d \
   --name email2api \
   --restart unless-stopped \
   -p 3000:3000 \
+  -p 127.0.0.1:8090:8090 \
   -v email2api-data:/data \
   -e EMAIL2API_TOKEN='replace-with-at-least-32-private-characters' \
+  -e EMAIL2API_ADMIN_ADDR=0.0.0.0:8090 \
   ghcr.io/lizhian/email2api:latest
 ```
 
@@ -41,6 +43,24 @@ docker compose up -d --build
 打开 `http://localhost:3000`，输入与环境变量一致的 Token。Token 必须至少 32 个字符，并且已有数据库不能直接更换 Token。
 
 数据存储在 `email2api-data` Docker volume。生产环境应在 HTTPS 反向代理后运行，避免 Bearer Token 经明文网络传输。
+
+### PocketBase 管理后台
+
+首次使用时，从终端创建 PocketBase 管理员。以 Compose 部署为例：
+
+```bash
+printf 'PocketBase password: '
+IFS= read -rs pocketbase_password
+printf '\n'
+printf '%s\n' "$pocketbase_password" | docker compose exec -T email2api email2api admin create admin@example.com
+unset pocketbase_password
+```
+
+使用 `docker run` 部署时，把命令中的 `docker compose exec -T email2api` 换成 `docker exec -i email2api`。本地运行时，保留与服务相同的数据目录和 Token 环境变量，使用 `go -C apps/server-go run . admin create admin@example.com` 接收密码。
+
+访问 `http://127.0.0.1:8090/_/`，使用上一步的邮箱和密码登录，在 Collections 查看 `accounts`、`folders`、`messages` 和 `settings`。后台提供只读浏览，时间、UID、已读标记等可直接查看，加密字段仍是密文。邮件同步、已读操作和邮箱配置请使用原管理页面或 API。
+
+Docker 示例仅将管理端口发布到宿主机回环地址。如果宿主机的 8090 已被占用，Compose 可设置 `EMAIL2API_ADMIN_PORT`，`docker run` 可调整端口映射的宿主机端口。本地直接运行时，默认端口被占用会自动选择回环端口，实际地址会写入启动日志。若容器运行在远端，可使用 `ssh -L 8090:127.0.0.1:8090 user@host` 后从本机打开后台。
 
 ### 镜像标签
 
@@ -78,7 +98,9 @@ npm run build
 | 变量 | 默认值 | 说明 |
 | --- | --- | --- |
 | `EMAIL2API_TOKEN` | 无 | 必填，至少 32 个字符，同时用于认证和密钥派生 |
-| `EMAIL2API_DATA_DIR` | `/data` | SQLite 数据目录 |
+| `EMAIL2API_DATA_DIR` | `/data` | 数据目录，PocketBase 使用其中的 `email2api-pocketbase` 子目录 |
+| `EMAIL2API_ADMIN_ADDR` | `127.0.0.1:8090` | PocketBase 管理监听地址，Compose 在容器内使用 `0.0.0.0:8090` |
+| `EMAIL2API_ADMIN_PORT` | `8090` | Compose 发布到宿主机回环地址的管理端口 |
 | `PORT` | `3000` | HTTP 监听端口 |
 | `HOST` | `0.0.0.0` | HTTP 监听地址 |
 | `SYNC_INTERVAL_SECONDS` | `10` | 新数据库的无 IDLE 轮询初始值，范围 5–3600 秒；初始化后由系统设置管理 |

@@ -3,12 +3,15 @@ package httpapi_test
 import (
 	"bytes"
 	"database/sql"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 
@@ -57,6 +60,12 @@ func TestLegacyDatabaseCompatibility(t *testing.T) {
 				seedCompatibilityDatabase(t, "legacy-current", referencePath)
 			}
 			before := encryptedCache(t, referencePath)
+			sourceBefore, err := os.ReadFile(path)
+			require(t, err)
+			walBefore, err := os.ReadFile(path + "-wal")
+			if !errors.Is(err, os.ErrNotExist) {
+				require(t, err)
+			}
 			db, err := store.Open(path, token, 25)
 			require(t, err)
 			server := httptest.NewServer(httpapi.New(token, db))
@@ -71,13 +80,24 @@ func TestLegacyDatabaseCompatibility(t *testing.T) {
 			assertAPIResponse(t, server, expected)
 			settings, err := db.GetSettings(t.Context())
 			require(t, err)
+			if after := pocketBaseEncryptedCache(t, db); !reflect.DeepEqual(after, before) {
+				t.Fatal("migration changed cached IDs or ciphertext")
+			}
 			server.Close()
 			require(t, db.Close())
 
-			if after := encryptedCache(t, path); !reflect.DeepEqual(after, before) {
-				t.Fatal("migration changed cached IDs or ciphertext")
+			sourceAfter, err := os.ReadFile(path)
+			require(t, err)
+			if !bytes.Equal(sourceAfter, sourceBefore) {
+				t.Fatal("migration changed the legacy database")
 			}
-			verifyMigratedSchema(t, path)
+			if walBefore != nil {
+				walAfter, err := os.ReadFile(path + "-wal")
+				require(t, err)
+				if !bytes.Equal(walAfter, walBefore) {
+					t.Fatal("migration changed the legacy WAL")
+				}
+			}
 			wantName, wantPageSize := "Fixture", 20
 			if mode == "legacy-v1" || mode == "legacy-mailboxes" {
 				wantName, wantPageSize = "", 100
@@ -346,20 +366,52 @@ func encryptedCache(t *testing.T, path string) []string {
 	return ciphertext
 }
 
-func verifyMigratedSchema(t *testing.T, path string) {
+func pocketBaseEncryptedCache(t *testing.T, db *store.Store) []string {
 	t.Helper()
-	db, err := sql.Open("sqlite", path)
+	const email, password = "admin@example.test", "compatibility-test-password"
+	require(t, db.CreateAdmin(email, password))
+	handler, err := db.AdminHandler()
 	require(t, err)
-	defer db.Close()
-	var version int
-	var journal string
-	require(t, db.QueryRow("PRAGMA user_version").Scan(&version))
-	require(t, db.QueryRow("PRAGMA journal_mode").Scan(&journal))
-	rows, err := db.Query("PRAGMA foreign_key_check")
+	server := httptest.NewServer(handler)
+	defer server.Close()
+	login, err := server.Client().Post(server.URL+"/api/collections/_superusers/auth-with-password", "application/json",
+		strings.NewReader(`{"identity":"`+email+`","password":"`+password+`"}`))
 	require(t, err)
-	defer rows.Close()
-	if version != 9 || journal != "wal" || rows.Next() {
-		t.Fatalf("unexpected migrated database schema: version=%d journal=%s", version, journal)
+	defer login.Body.Close()
+	var auth struct{ Token string }
+	require(t, json.NewDecoder(login.Body).Decode(&auth))
+	if login.StatusCode != 200 || auth.Token == "" {
+		t.Fatal("PocketBase admin sign-in failed")
 	}
-	require(t, rows.Err())
+	var cache []string
+	for _, table := range []struct {
+		name   string
+		fields []string
+	}{
+		{"email2api_meta", []string{"value"}},
+		{"accounts", []string{"config_enc", "credential_enc"}},
+		{"messages", []string{"mailbox_path_enc", "content_enc"}},
+	} {
+		status, body := request(t, server, "GET", "/api/collections/"+table.name+"/records", auth.Token)
+		if status != 200 {
+			t.Fatalf("read PocketBase %s: HTTP %d", table.name, status)
+		}
+		var list struct{ Items []map[string]any }
+		require(t, json.Unmarshal(body, &list))
+		for _, item := range list.Items {
+			value := item["id"].(string)
+			for _, field := range table.fields {
+				encoded, ok := item[field].(string)
+				if !ok {
+					t.Fatalf("PocketBase %s record omitted %s", table.name, field)
+				}
+				dec, err := base64.StdEncoding.DecodeString(encoded)
+				require(t, err)
+				value += fmt.Sprintf("%X", dec)
+			}
+			cache = append(cache, value)
+		}
+	}
+	slices.Sort(cache)
+	return cache
 }

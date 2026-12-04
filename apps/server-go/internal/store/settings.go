@@ -2,7 +2,6 @@ package store
 
 import (
 	"context"
-	"database/sql"
 	"strings"
 
 	"github.com/lizhian/email2api/apps/server-go/internal/jsstring"
@@ -45,9 +44,9 @@ func (s *Store) GetSettings(ctx context.Context) (Settings, error) {
 	return s.readSettings(ctx, s.db)
 }
 
-func (s *Store) readSettings(ctx context.Context, db rowQuerier) (Settings, error) {
+func (s *Store) readSettings(ctx context.Context, db database) (Settings, error) {
 	settings := Settings{RemoteImageAllowlist: []string{}}
-	var allowlist, name []byte
+	var allowlist, name ciphertext
 	err := db.QueryRowContext(ctx, `SELECT max_messages_per_account, poll_interval_seconds, page_size, max_concurrent_downloads,
 		max_attachment_size_mb, auto_load_remote_images, remote_image_allowlist_enc, default_sender_name_enc
 		FROM settings WHERE id = 1`).Scan(&settings.MaxMessagesPerAccount, &settings.PollIntervalSeconds, &settings.PageSize,
@@ -68,7 +67,7 @@ func (s *Store) readSettings(ctx context.Context, db rowQuerier) (Settings, erro
 
 func (s *Store) UpdateSettings(ctx context.Context, input SettingsUpdate) (SettingsUpdateResult, error) {
 	var result SettingsUpdateResult
-	var allowlist, name []byte
+	var allowlist, name ciphertext
 	var err error
 	if input.RemoteImageAllowlist != nil {
 		seen := make(map[string]bool, len(input.RemoteImageAllowlist))
@@ -91,12 +90,12 @@ func (s *Store) UpdateSettings(ctx context.Context, input SettingsUpdate) (Setti
 			return result, err
 		}
 	}
-	tx, err := s.db.BeginTx(ctx, nil)
+	tx, err := s.begin(ctx, false)
 	if err != nil {
 		return result, err
 	}
 	defer tx.Rollback()
-	previous, err := s.readSettings(ctx, tx)
+	previous, err := s.readSettings(ctx, tx.database)
 	if err != nil {
 		return result, err
 	}
@@ -104,14 +103,14 @@ func (s *Store) UpdateSettings(ctx context.Context, input SettingsUpdate) (Setti
 		max_messages_per_account = COALESCE(?, max_messages_per_account), poll_interval_seconds = COALESCE(?, poll_interval_seconds),
 		page_size = COALESCE(?, page_size), max_concurrent_downloads = COALESCE(?, max_concurrent_downloads),
 		max_attachment_size_mb = COALESCE(?, max_attachment_size_mb), auto_load_remote_images = COALESCE(?, auto_load_remote_images),
-		remote_image_allowlist_enc = COALESCE(?, remote_image_allowlist_enc),
+		remote_image_allowlist_enc = COALESCE(NULLIF(?, ''), remote_image_allowlist_enc),
 		default_sender_name_enc = CASE WHEN ? THEN ? ELSE default_sender_name_enc END WHERE id = 1`,
 		input.MaxMessagesPerAccount, input.PollIntervalSeconds, input.PageSize, input.MaxConcurrentDownloads,
 		input.MaxAttachmentSizeMB, input.AutoLoadRemoteImages, allowlist, input.DefaultSenderName != nil, name)
 	if err != nil {
 		return result, err
 	}
-	next, err := s.readSettings(ctx, tx)
+	next, err := s.readSettings(ctx, tx.database)
 	if err != nil {
 		return result, err
 	}
@@ -126,7 +125,7 @@ func (s *Store) UpdateSettings(ctx context.Context, input SettingsUpdate) (Setti
 	return result, tx.Commit()
 }
 
-func pruneMessages(ctx context.Context, tx *sql.Tx, maxMessages int) ([]RetentionDeletion, error) {
+func pruneMessages(ctx context.Context, tx transaction, maxMessages int) ([]RetentionDeletion, error) {
 	var changes []MessageChange
 	err := deletedMessages(ctx, tx, &changes, `id IN (
 		SELECT id FROM (

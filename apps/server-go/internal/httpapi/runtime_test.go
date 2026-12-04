@@ -38,16 +38,16 @@ func TestRuntimeAPIContract(t *testing.T) {
 	accounts, err := db.ListAccounts(t.Context())
 	require(t, err)
 	secure := true
+	updatedAt := make(map[string]string, len(accounts))
 	for _, account := range accounts {
-		_, err := db.UpdateAccount(t.Context(), account.ID, nil, nil, store.AccountOptions{
+		updated, err := db.UpdateAccount(t.Context(), account.ID, nil, nil, store.AccountOptions{
 			IMAP: &store.IMAPInput{Provider: "custom", MailServerInput: store.MailServerInput{
 				Host: "127.0.0.1", Port: &imapPort, Secure: &secure,
 			}},
 			SMTP: &store.MailServerInput{Host: "127.0.0.1", Port: &smtpPort, Secure: &secure}, SMTPSet: true,
 		})
 		require(t, err)
-		// Only transport ports vary between runs. Keep the captured account timestamps.
-		execFixtureSQL(t, path, "UPDATE accounts SET updated_at = ? WHERE id = ?", account.UpdatedAt, account.ID)
+		updatedAt[account.ID] = updated.Account.UpdatedAt
 	}
 	api := httpapi.NewWithOptions(token, db, httpapi.Options{IMAPTLSConfig: &tls.Config{RootCAs: roots}, EventHeartbeat: 15 * time.Millisecond})
 	server := httptest.NewServer(api)
@@ -55,6 +55,12 @@ func TestRuntimeAPIContract(t *testing.T) {
 	defer api.Close()
 
 	for _, want := range responses {
+		if (want.Method == "GET" && want.Path == "/api/v1/accounts") || (want.Method == "PUT" && want.Path == "/api/v1/accounts/order") {
+			for _, record := range want.Body.([]any) {
+				account := record.(map[string]any)
+				account["updatedAt"] = updatedAt[account["id"].(string)]
+			}
+		}
 		t.Run(want.Method+" "+want.Path, func(t *testing.T) {
 			status, raw := request(t, server, want.Method, want.Path, "")
 			var denied any

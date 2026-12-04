@@ -9,8 +9,12 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"strings"
+	"sync"
 
-	_ "modernc.org/sqlite"
+	"github.com/pocketbase/dbx"
+	"github.com/pocketbase/pocketbase/core"
+	_ "github.com/pocketbase/pocketbase/migrations"
 )
 
 const keyCheck = "email2api-key-check-v1"
@@ -18,8 +22,10 @@ const keyCheck = "email2api-key-check-v1"
 var ErrDatabaseToken = errors.New("EMAIL2API_TOKEN cannot decrypt the existing database")
 
 type Store struct {
-	db     *sql.DB
+	app    *core.BaseApp
+	db     database
 	crypto databaseCrypto
+	close  func() error
 }
 
 func Open(path, token string, pollIntervalSeconds int) (*Store, error) {
@@ -27,36 +33,40 @@ func Open(path, token string, pollIntervalSeconds int) (*Store, error) {
 	if err != nil {
 		return nil, err
 	}
-	if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
+	dir := strings.TrimSuffix(path, filepath.Ext(path)) + "-pocketbase"
+	if err := os.MkdirAll(dir, 0700); err != nil {
 		return nil, err
 	}
-	dsn := url.URL{Scheme: "file", Path: filepath.ToSlash(path), RawQuery: "_pragma=foreign_keys(1)&_pragma=busy_timeout(5000)&_txlock=immediate"}
-	db, err := sql.Open("sqlite", dsn.String())
-	if err != nil {
-		return nil, err
+	app := core.NewBaseApp(core.BaseAppConfig{DataDir: dir, DBConnect: func(path string) (*dbx.DB, error) {
+		uri := sqliteFileURI(path)
+		return core.DefaultDBConnect(uri.String())
+	}})
+	closeApp := sync.OnceValue(func() error {
+		return app.OnTerminate().Trigger(&core.TerminateEvent{App: app}, func(e *core.TerminateEvent) error {
+			return e.App.ResetBootstrapState()
+		})
+	})
+	if err := app.Bootstrap(); err != nil {
+		closeApp()
+		return nil, fmt.Errorf("open PocketBase: %w", err)
 	}
-	keys, err := initialize(db, token, pollIntervalSeconds)
+	keys, err := initializePocketBase(app, path, token, pollIntervalSeconds)
 	if err != nil {
-		db.Close()
+		closeApp()
 		return nil, fmt.Errorf("open email2api database: %w", err)
 	}
-	var mode string
-	if err := db.QueryRow("PRAGMA journal_mode = WAL").Scan(&mode); err != nil {
-		db.Close()
-		return nil, fmt.Errorf("enable SQLite WAL: %w", err)
-	}
-	if mode != "wal" {
-		db.Close()
-		return nil, fmt.Errorf("could not enable SQLite WAL (journal mode %s)", mode)
-	}
-	return &Store{db: db, crypto: keys}, nil
+	return &Store{app: app, db: database{app.DB()}, crypto: keys, close: closeApp}, nil
 }
 
 func (s *Store) Close() error {
-	return s.db.Close()
+	return s.close()
 }
 
-func initialize(db *sql.DB, token string, pollIntervalSeconds int) (databaseCrypto, error) {
+func sqliteFileURI(path string) url.URL {
+	return url.URL{Scheme: "file", Path: filepath.ToSlash(path)}
+}
+
+func initializeLegacy(db *sql.DB, token string, pollIntervalSeconds int) (databaseCrypto, error) {
 	tx, err := db.BeginTx(context.Background(), nil)
 	if err != nil {
 		return databaseCrypto{}, err
@@ -115,9 +125,5 @@ func verifyKey(tx *sql.Tx, token string) (databaseCrypto, error) {
 		_, err = tx.Exec("INSERT INTO meta(key, value) VALUES ('key_check', ?)", check)
 		return keys, err
 	}
-	var checkValue string
-	if keys.decrypt(check, &checkValue) != nil || checkValue != keyCheck {
-		return databaseCrypto{}, ErrDatabaseToken
-	}
-	return keys, nil
+	return keys, keys.verify(check)
 }

@@ -2,7 +2,6 @@ package store
 
 import (
 	"context"
-	"database/sql"
 	"errors"
 	"slices"
 )
@@ -10,7 +9,7 @@ import (
 var ErrSyncConfigChanged = errors.New("IMAP configuration changed during sync")
 
 func (s *Store) RemoveMissingJunk(ctx context.Context, expected StoredAccount) ([]MessageChange, error) {
-	tx, err := s.db.BeginTx(ctx, nil)
+	tx, err := s.begin(ctx, false)
 	if err != nil {
 		return nil, err
 	}
@@ -40,7 +39,7 @@ type AccountSyncState struct {
 
 func (s *Store) SetAccountSyncState(ctx context.Context, account StoredAccount, status string, mode *string, problem string, synced bool) (AccountSyncState, error) {
 	var state AccountSyncState
-	var encrypted []byte
+	var encrypted ciphertext
 	var err error
 	if problem != "" {
 		encrypted, err = s.crypto.encrypt(problem)
@@ -48,7 +47,7 @@ func (s *Store) SetAccountSyncState(ctx context.Context, account StoredAccount, 
 			return state, err
 		}
 	}
-	tx, err := s.db.BeginTx(ctx, nil)
+	tx, err := s.begin(ctx, false)
 	if err != nil {
 		return state, err
 	}
@@ -57,9 +56,9 @@ func (s *Store) SetAccountSyncState(ctx context.Context, account StoredAccount, 
 		return state, err
 	}
 	now := accountTimestamp()
-	err = tx.QueryRowContext(ctx, `UPDATE accounts SET status = ?, sync_mode = ?, error_enc = ?,
+	err = tx.QueryRowContext(ctx, `UPDATE accounts SET status = ?, sync_mode = COALESCE(?, ''), error_enc = ?,
 		last_sync_at = CASE WHEN ? THEN ? ELSE last_sync_at END, updated_at = ? WHERE id = ?
-		RETURNING id, status, sync_mode, last_sync_at`, status, mode, encrypted, synced, now, now, account.ID).
+		RETURNING id, status, NULLIF(sync_mode, ''), NULLIF(last_sync_at, '')`, status, mode, encrypted, synced, now, now, account.ID).
 		Scan(&state.AccountID, &state.Status, &state.SyncMode, &state.LastSyncedAt)
 	if err != nil {
 		return state, err
@@ -67,8 +66,8 @@ func (s *Store) SetAccountSyncState(ctx context.Context, account StoredAccount, 
 	return state, tx.Commit()
 }
 
-func (s *Store) currentSyncAccount(ctx context.Context, tx *sql.Tx, expected StoredAccount) (StoredAccount, error) {
-	current, err := s.getStoredAccount(ctx, tx, expected.ID)
+func (s *Store) currentSyncAccount(ctx context.Context, tx transaction, expected StoredAccount) (StoredAccount, error) {
+	current, err := s.getStoredAccount(ctx, tx.database, expected.ID)
 	if err != nil {
 		return current, err
 	}
@@ -102,7 +101,7 @@ func (s *Store) MailboxCounts(ctx context.Context, accountID string, paths []str
 }
 
 func (s *Store) UpdateSyncFolders(ctx context.Context, expected StoredAccount, folders []SyncFolder) (Account, []MessageChange, error) {
-	tx, err := s.db.BeginTx(ctx, nil)
+	tx, err := s.begin(ctx, false)
 	if err != nil {
 		return Account{}, nil, err
 	}
@@ -126,8 +125,8 @@ func (s *Store) UpdateSyncFolders(ctx context.Context, expected StoredAccount, f
 			return Account{}, nil, err
 		}
 	}
-	_, err = tx.ExecContext(ctx, `UPDATE accounts SET config_enc = ?, status = 'pending', sync_mode = NULL,
-		error_enc = NULL, updated_at = ? WHERE id = ?`, encrypted, accountTimestamp(), current.ID)
+	_, err = tx.ExecContext(ctx, `UPDATE accounts SET config_enc = ?, status = 'pending', sync_mode = '',
+		error_enc = '', updated_at = ? WHERE id = ?`, encrypted, accountTimestamp(), current.ID)
 	if err != nil {
 		return Account{}, nil, err
 	}

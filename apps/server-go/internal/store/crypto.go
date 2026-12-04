@@ -34,7 +34,7 @@ func deriveKeys(token string, salt []byte) (databaseCrypto, error) {
 	return databaseCrypto{aead: aead, indexKey: material[32:]}, err
 }
 
-func (c databaseCrypto) encrypt(value any) ([]byte, error) {
+func (c databaseCrypto) encrypt(value any) (ciphertext, error) {
 	plaintext, err := json.Marshal(value)
 	if err != nil {
 		return nil, err
@@ -58,6 +58,14 @@ func (c databaseCrypto) decrypt(blob []byte, dest any) error {
 		return err
 	}
 	return json.Unmarshal(plaintext, dest)
+}
+
+func (c databaseCrypto) verify(check []byte) error {
+	var value string
+	if c.decrypt(check, &value) != nil || value != keyCheck {
+		return ErrDatabaseToken
+	}
+	return nil
 }
 
 func (c databaseCrypto) mailboxKey(path string) string {

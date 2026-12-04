@@ -178,7 +178,7 @@ func (s *Store) ListMessages(ctx context.Context, query MessageQuery) (MessagePa
 	}
 	where := " WHERE " + strings.Join(conditions, " AND ")
 
-	tx, err := s.db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	tx, err := s.begin(ctx, true)
 	if err != nil {
 		return page, err
 	}
@@ -260,7 +260,7 @@ const messageSelect = `SELECT messages.id, account_id, display_time, folder_kind
 
 type messageRow struct {
 	MessageSummary
-	content, config []byte
+	content, config ciphertext
 }
 
 func readMessage(scanner interface{ Scan(...any) error }) (messageRow, error) {

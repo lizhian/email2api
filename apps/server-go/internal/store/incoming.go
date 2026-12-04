@@ -64,7 +64,7 @@ func (s *Store) MailboxVersions(ctx context.Context, accountID, path string, val
 	result := make(map[uint32]CachedVersions)
 	for rows.Next() {
 		var uid uint32
-		var encrypted []byte
+		var encrypted ciphertext
 		var versions CachedVersions
 		if err := rows.Scan(&uid, &versions.DisplayTime, &encrypted); err != nil {
 			return nil, err
@@ -105,7 +105,7 @@ func (w MailboxWindow) Folder() string {
 }
 
 func (s *Store) SaveMailboxWindow(ctx context.Context, expected StoredAccount, window MailboxWindow) ([]MessageChange, error) {
-	tx, err := s.db.BeginTx(ctx, nil)
+	tx, err := s.begin(ctx, false)
 	if err != nil {
 		return nil, err
 	}
@@ -153,7 +153,7 @@ func (s *Store) SaveMailboxWindow(ctx context.Context, expected StoredAccount, w
 	return changes, nil
 }
 
-func (s *Store) saveMailbox(ctx context.Context, tx *sql.Tx, account StoredAccount, window MailboxWindow, changes *[]MessageChange) error {
+func (s *Store) saveMailbox(ctx context.Context, tx transaction, account StoredAccount, window MailboxWindow, changes *[]MessageChange) error {
 	validity := strconv.FormatUint(uint64(window.Validity), 10)
 	key := s.crypto.mailboxKey(window.Path)
 	path, err := s.crypto.encrypt(window.Path)
@@ -176,7 +176,7 @@ func (s *Store) saveMailbox(ctx context.Context, tx *sql.Tx, account StoredAccou
 		}
 		var id, folder string
 		var read bool
-		var encrypted []byte
+		var encrypted ciphertext
 		err := tx.QueryRowContext(ctx, `SELECT id, folder_kind, is_read, content_enc FROM messages
 			WHERE account_id = ? AND mailbox_key = ? AND uid_validity = ? AND uid = ?`,
 			account.ID, key, validity, message.UID).Scan(&id, &folder, &read, &encrypted)
@@ -248,7 +248,7 @@ func (s *Store) saveMailbox(ctx context.Context, tx *sql.Tx, account StoredAccou
 			_, err = tx.ExecContext(ctx, `INSERT INTO messages(id, account_id, folder_kind, mailbox_key, mailbox_path_enc, uid,
 				uid_validity, is_read, display_time, has_attachments, content_enc, created_at, updated_at)
 				VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`, id, account.ID, nextFolder, key, path, message.UID,
-				validity, message.Read, message.DisplayTime, hasAttachments, encrypted, now, now)
+				validity, message.Read, message.DisplayTime, hasAttachments != nil && *hasAttachments, encrypted, now, now)
 			change := changeFor(changes, account.ID, nextFolder)
 			change.AddedIDs = append(change.AddedIDs, id)
 		}
@@ -263,7 +263,7 @@ func (s *Store) saveMailbox(ctx context.Context, tx *sql.Tx, account StoredAccou
 	return err
 }
 
-func deleteMailbox(ctx context.Context, tx *sql.Tx, account, key string, changes *[]MessageChange) error {
+func deleteMailbox(ctx context.Context, tx transaction, account, key string, changes *[]MessageChange) error {
 	if err := deletedMessages(ctx, tx, changes, "account_id = ? AND mailbox_key = ?", account, key); err != nil {
 		return err
 	}
@@ -271,7 +271,7 @@ func deleteMailbox(ctx context.Context, tx *sql.Tx, account, key string, changes
 	return err
 }
 
-func deletedMessages(ctx context.Context, tx *sql.Tx, changes *[]MessageChange, where string, args ...any) error {
+func deletedMessages(ctx context.Context, tx transaction, changes *[]MessageChange, where string, args ...any) error {
 	rows, err := tx.QueryContext(ctx, "DELETE FROM messages WHERE "+where+" RETURNING account_id, folder_kind, id", args...)
 	if err != nil {
 		return err
@@ -288,8 +288,8 @@ func deletedMessages(ctx context.Context, tx *sql.Tx, changes *[]MessageChange, 
 	return rows.Err()
 }
 
-func (s *Store) enforceAccountRetention(ctx context.Context, tx *sql.Tx, account string, changes *[]MessageChange) error {
-	settings, err := s.readSettings(ctx, tx)
+func (s *Store) enforceAccountRetention(ctx context.Context, tx transaction, account string, changes *[]MessageChange) error {
+	settings, err := s.readSettings(ctx, tx.database)
 	if err != nil {
 		return err
 	}
@@ -360,7 +360,7 @@ func reclassify(content map[string]json.RawMessage, account StoredAccount, heade
 	return !reflect.DeepEqual(previous, next), nil
 }
 
-func (s *Store) reclassifyAccountMessages(ctx context.Context, tx *sql.Tx, account StoredAccount) ([]MessageChange, error) {
+func (s *Store) reclassifyAccountMessages(ctx context.Context, tx transaction, account StoredAccount) ([]MessageChange, error) {
 	type row struct {
 		id, folder string
 	}
@@ -384,7 +384,7 @@ func (s *Store) reclassifyAccountMessages(ctx context.Context, tx *sql.Tx, accou
 	var changes []MessageChange
 	now := accountTimestamp()
 	for _, message := range messages {
-		var cached []byte
+		var cached ciphertext
 		if err := tx.QueryRowContext(ctx, `SELECT content_enc FROM messages WHERE id = ?`, message.id).Scan(&cached); err != nil {
 			return nil, err
 		}

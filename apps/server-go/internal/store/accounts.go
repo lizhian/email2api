@@ -83,18 +83,10 @@ type AccountUpdateResult struct {
 	Reclassified     []MessageChange
 }
 
-const publicAccountSelect = `SELECT id, config_enc, status, sync_mode, last_sync_at, error_enc, created_at, updated_at,
+const publicAccountSelect = `SELECT id, config_enc, status, NULLIF(sync_mode, ''), NULLIF(last_sync_at, ''), error_enc, created_at, updated_at,
 	(SELECT COUNT(*) FROM messages WHERE account_id = accounts.id),
 	(SELECT COUNT(*) FROM messages WHERE account_id = accounts.id AND is_read = 0)
 	FROM accounts`
-
-type accountReader interface {
-	QueryContext(context.Context, string, ...any) (*sql.Rows, error)
-}
-
-type rowQuerier interface {
-	QueryRowContext(context.Context, string, ...any) *sql.Row
-}
 
 func (s *Store) ListAccounts(ctx context.Context) ([]Account, error) {
 	return s.listAccounts(ctx, s.db)
@@ -117,7 +109,7 @@ func (s *Store) ListAccountIDs(ctx context.Context) ([]string, error) {
 	return ids, rows.Err()
 }
 
-func (s *Store) listAccounts(ctx context.Context, db accountReader) ([]Account, error) {
+func (s *Store) listAccounts(ctx context.Context, db database) ([]Account, error) {
 	rows, err := db.QueryContext(ctx, publicAccountSelect+" ORDER BY sort_order, created_at, id")
 	if err != nil {
 		return nil, err
@@ -136,7 +128,7 @@ func (s *Store) listAccounts(ctx context.Context, db accountReader) ([]Account, 
 
 func (s *Store) scanPublicAccount(row interface{ Scan(...any) error }) (Account, error) {
 	account := Account{HasCredential: true}
-	var configEnc, errorEnc []byte
+	var configEnc, errorEnc ciphertext
 	if err := row.Scan(&account.ID, &configEnc, &account.Status, &account.SyncMode, &account.LastSyncedAt, &errorEnc,
 		&account.CreatedAt, &account.UpdatedAt, &account.MessageCount, &account.UnreadCount); err != nil {
 		return Account{}, err
@@ -204,8 +196,8 @@ func (s *Store) CreateAccount(ctx context.Context, email, password string, input
 		return Account{}, err
 	}
 	now := accountTimestamp()
-	_, err = s.db.ExecContext(ctx, `INSERT INTO accounts(id, email_hash, config_enc, credential_enc, sort_order, created_at, updated_at)
-		VALUES (?, ?, ?, ?, (SELECT COALESCE(MAX(sort_order), -1) + 1 FROM accounts), ?, ?)`,
+	_, err = s.db.ExecContext(ctx, `INSERT INTO accounts(id, email_hash, config_enc, credential_enc, status, sort_order, created_at, updated_at)
+		VALUES (?, ?, ?, ?, 'pending', (SELECT COALESCE(MAX(sort_order), -1) + 1 FROM accounts), ?, ?)`,
 		id.String(), s.crypto.fingerprint(email), configEnc, credential, now, now)
 	if err != nil {
 		return Account{}, accountWriteError(err)
@@ -218,8 +210,8 @@ func (s *Store) GetStoredAccount(ctx context.Context, id string) (StoredAccount,
 	return s.getStoredAccount(ctx, s.db, id)
 }
 
-func (s *Store) getStoredAccount(ctx context.Context, db rowQuerier, id string) (StoredAccount, error) {
-	var configEnc, credentialEnc []byte
+func (s *Store) getStoredAccount(ctx context.Context, db database, id string) (StoredAccount, error) {
+	var configEnc, credentialEnc ciphertext
 	err := db.QueryRowContext(ctx, "SELECT config_enc, credential_enc FROM accounts WHERE id = ?", id).Scan(&configEnc, &credentialEnc)
 	if errors.Is(err, sql.ErrNoRows) {
 		return StoredAccount{}, ErrAccountNotFound
@@ -245,12 +237,12 @@ func (s *Store) getStoredAccount(ctx context.Context, db rowQuerier, id string) 
 
 func (s *Store) UpdateAccount(ctx context.Context, id string, email, password *string, input AccountOptions) (AccountUpdateResult, error) {
 	var result AccountUpdateResult
-	tx, err := s.db.BeginTx(ctx, nil)
+	tx, err := s.begin(ctx, false)
 	if err != nil {
 		return result, err
 	}
 	defer tx.Rollback()
-	current, err := s.getStoredAccount(ctx, tx, id)
+	current, err := s.getStoredAccount(ctx, tx.database, id)
 	if err != nil {
 		return result, err
 	}
@@ -290,7 +282,7 @@ func (s *Store) UpdateAccount(ctx context.Context, id string, email, password *s
 	if err != nil {
 		return result, err
 	}
-	var credential []byte
+	var credential ciphertext
 	if password != nil {
 		credential, err = s.crypto.encrypt(*password)
 		if err != nil {
@@ -298,9 +290,9 @@ func (s *Store) UpdateAccount(ctx context.Context, id string, email, password *s
 		}
 	}
 	restart := email != nil || password != nil || input.IMAP != nil
-	_, err = tx.ExecContext(ctx, `UPDATE accounts SET email_hash = ?, config_enc = ?, credential_enc = COALESCE(?, credential_enc),
-		status = CASE WHEN ? THEN 'pending' ELSE status END, sync_mode = CASE WHEN ? THEN NULL ELSE sync_mode END,
-		error_enc = CASE WHEN ? THEN NULL ELSE error_enc END, updated_at = ? WHERE id = ?`,
+	_, err = tx.ExecContext(ctx, `UPDATE accounts SET email_hash = ?, config_enc = ?, credential_enc = COALESCE(NULLIF(?, ''), credential_enc),
+		status = CASE WHEN ? THEN 'pending' ELSE status END, sync_mode = CASE WHEN ? THEN '' ELSE sync_mode END,
+		error_enc = CASE WHEN ? THEN '' ELSE error_enc END, updated_at = ? WHERE id = ?`,
 		s.crypto.fingerprint(nextEmail), config, credential, restart, restart, restart, accountTimestamp(), id)
 	if err != nil {
 		return result, accountWriteError(err)
@@ -323,7 +315,7 @@ func (s *Store) UpdateAccount(ctx context.Context, id string, email, password *s
 
 func (s *Store) ReorderAccounts(ctx context.Context, ids []string) ([]Account, error) {
 	const invalidOrder = InputError("账号排序数据无效")
-	tx, err := s.db.BeginTx(ctx, nil)
+	tx, err := s.begin(ctx, false)
 	if err != nil {
 		return nil, err
 	}
@@ -353,7 +345,7 @@ func (s *Store) ReorderAccounts(ctx context.Context, ids []string) ([]Account, e
 			return nil, invalidOrder
 		}
 	}
-	accounts, err := s.listAccounts(ctx, tx)
+	accounts, err := s.listAccounts(ctx, tx.database)
 	if err != nil {
 		return nil, err
 	}
@@ -361,12 +353,19 @@ func (s *Store) ReorderAccounts(ctx context.Context, ids []string) ([]Account, e
 }
 
 func (s *Store) DeleteAccount(ctx context.Context, id string) error {
-	tx, err := s.db.BeginTx(ctx, nil)
+	tx, err := s.begin(ctx, false)
 	if err != nil {
 		return err
 	}
 	defer tx.Rollback()
-	if _, err := s.getStoredAccount(ctx, tx, id); err != nil {
+	if _, err := s.getStoredAccount(ctx, tx.database, id); err != nil {
+		return err
+	}
+	// PocketBase applies relationship cascades to record deletes, not SQL statements.
+	if _, err := tx.ExecContext(ctx, "DELETE FROM messages WHERE account_id = ?", id); err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, "DELETE FROM folders WHERE account_id = ?", id); err != nil {
 		return err
 	}
 	if _, err := tx.ExecContext(ctx, "DELETE FROM accounts WHERE id = ?", id); err != nil {

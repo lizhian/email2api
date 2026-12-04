@@ -21,7 +21,7 @@ func (s *Store) MessageLocation(ctx context.Context, id string) (StoredAccount, 
 }
 
 func (s *Store) AttachmentLocation(ctx context.Context, messageID, attachmentID string) (StoredAccount, MessageLocation, mailcontent.Attachment, error) {
-	var content []byte
+	var content ciphertext
 	var attachment mailcontent.Attachment
 	account, location, err := s.messageLocation(ctx, messageID, &content)
 	if err != nil {
@@ -44,16 +44,16 @@ func (s *Store) AttachmentLocation(ctx context.Context, messageID, attachmentID 
 	return account, location, attachment, ErrAttachmentNotFound
 }
 
-func (s *Store) messageLocation(ctx context.Context, id string, content *[]byte) (StoredAccount, MessageLocation, error) {
+func (s *Store) messageLocation(ctx context.Context, id string, content *ciphertext) (StoredAccount, MessageLocation, error) {
 	var account StoredAccount
 	var location MessageLocation
-	tx, err := s.db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	tx, err := s.begin(ctx, true)
 	if err != nil {
 		return account, location, err
 	}
 	defer tx.Rollback()
 	var accountID string
-	var path []byte
+	var path ciphertext
 	columns := "account_id, folder_kind, mailbox_path_enc, uid, uid_validity"
 	dest := []any{&accountID, &location.Folder, &path, &location.UID, &location.Validity}
 	if content != nil {
@@ -71,17 +71,17 @@ func (s *Store) messageLocation(ctx context.Context, id string, content *[]byte)
 		return account, location, err
 	}
 	location.ID = id
-	account, err = s.getStoredAccount(ctx, tx, accountID)
+	account, err = s.getStoredAccount(ctx, tx.database, accountID)
 	return account, location, err
 }
 
 func (s *Store) UnreadMessageLocations(ctx context.Context, accountID string) (StoredAccount, []MessageLocation, error) {
-	tx, err := s.db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	tx, err := s.begin(ctx, true)
 	if err != nil {
 		return StoredAccount{}, nil, err
 	}
 	defer tx.Rollback()
-	account, err := s.getStoredAccount(ctx, tx, accountID)
+	account, err := s.getStoredAccount(ctx, tx.database, accountID)
 	if err != nil {
 		return account, nil, err
 	}
@@ -94,7 +94,7 @@ func (s *Store) UnreadMessageLocations(ctx context.Context, accountID string) (S
 	var locations []MessageLocation
 	for rows.Next() {
 		var location MessageLocation
-		var path []byte
+		var path ciphertext
 		if err := rows.Scan(&location.ID, &location.Folder, &path, &location.UID, &location.Validity); err != nil {
 			return account, nil, err
 		}
@@ -107,7 +107,7 @@ func (s *Store) UnreadMessageLocations(ctx context.Context, accountID string) (S
 }
 
 func (s *Store) CheckMessageLocation(ctx context.Context, account StoredAccount, location *MessageLocation) error {
-	tx, err := s.db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	tx, err := s.begin(ctx, true)
 	if err != nil {
 		return err
 	}
@@ -127,7 +127,7 @@ func (s *Store) CheckMessageLocation(ctx context.Context, account StoredAccount,
 const messageLocationWhere = "id = ? AND account_id = ? AND mailbox_key = ? AND uid = ? AND uid_validity = ?"
 
 func (s *Store) UpdateMessageRead(ctx context.Context, account StoredAccount, locations []MessageLocation, read bool) ([]MessageChange, error) {
-	tx, err := s.db.BeginTx(ctx, nil)
+	tx, err := s.begin(ctx, false)
 	if err != nil {
 		return nil, err
 	}
