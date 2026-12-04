@@ -4,15 +4,15 @@
   "version": "0.1.0",
   "type": "module",
   "workspaces": [
-    "apps/*",
-    "packages/*"
+    "apps/web",
+    "packages/shared"
   ],
   "scripts": {
     "build": "npm run build -w @email2api/shared && npm run build -w @email2api/web && npm run build:server",
     "build:server": "go -C apps/server-go build -o ../../dist/email2api .",
     "dev": "npm run build:server && concurrently -k -n server,web -c blue,green \"./dist/email2api\" \"npm run dev -w @email2api/web\"",
-    "test": "npm run test -w @email2api/server && npm run test -w @email2api/web",
-    "typecheck": "npm run typecheck -w @email2api/shared && npm run typecheck -w @email2api/server && npm run typecheck -w @email2api/web",
+    "test": "go -C apps/server-go test ./... && npm run test -w @email2api/web",
+    "typecheck": "npm run typecheck -w @email2api/shared && npm run typecheck -w @email2api/web",
     "start": "./dist/email2api"
   },
   "devDependencies": {

@@ -6,14 +6,13 @@
 
 email2api 将多个 IMAP 邮箱同步到本地加密 SQLite 缓存，并通过 Go HTTP API 和 React 管理端提供访问能力。
 
-- `apps/server-go`：默认 Go 服务，包含 HTTP/SSE、IMAP/SMTP、SQLite 和静态资源托管。
-- `apps/server`：Node/Fastify 兼容性对照和回滚基线。
+- `apps/server-go`：Go 服务，包含 HTTP/SSE、IMAP/SMTP、SQLite 和静态资源托管。
 - `apps/web`：React 19 + Vite 管理端。
 - `packages/shared`：前后端共享类型和 API 契约。
 
 ## 开发约定
 
-- 后端使用 Go。管理端、共享契约及 Node 基线使用 TypeScript 和 ESM。遵循现有模块边界与命名风格。
+- 后端使用 Go。管理端和共享契约使用 TypeScript 和 ESM。遵循现有模块边界与命名风格。
 - 优先修改最小必要范围，不进行无关重构、依赖升级或格式化。
 - 共享响应结构或字段发生变化时，先更新 `packages/shared`，再同步服务端、管理端和测试。
 - 手工编辑文件使用补丁方式，保持 ASCII；只有中文文案和已有中文文件可以使用 Unicode。
@@ -100,7 +99,7 @@ email2api 将多个 IMAP 邮箱同步到本地加密 SQLite 缓存，并通过 G
 
 ## 常用命令
 
-要求 Go 1.26 或更高版本及 Node.js 22 或更高版本。Docker 使用 Node.js 24 构建管理端。
+要求 Go 1.26 或更高版本。管理端构建与测试要求 Node.js 22 或更高版本，Docker 使用 Node.js 24 构建管理端。
 
 ```bash
 npm ci
@@ -116,8 +115,7 @@ docker build -t email2api:local .
 聚焦验证可以使用：
 
 ```bash
-npm run typecheck -w @email2api/server
-npm run test -w @email2api/server -- src/imap.test.ts
+go -C apps/server-go test ./internal/httpapi -run TestManualIMAPSyncAndEvents
 npm run test -w @email2api/web
 ```
 

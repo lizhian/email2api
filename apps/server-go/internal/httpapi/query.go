@@ -95,7 +95,7 @@ func parseMessageQuery(rawQuery string) (store.MessageQuery, map[string][]string
 func queryUnescape(input string) string {
 	value, err := url.QueryUnescape(input)
 	if err != nil {
-		// Fastify keeps a malformed escape as text so field validation can reject it.
+		// Preserve malformed escapes for field validation.
 		return strings.ReplaceAll(input, "+", " ")
 	}
 	return value

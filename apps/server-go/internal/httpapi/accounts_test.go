@@ -14,7 +14,7 @@ import (
 
 func TestAccountCreation(t *testing.T) {
 	server := configServer(t, filepath.Join(t.TempDir(), "email2api.db"))
-	assertNodeResponse(t, server, nodeResponse{Path: "/api/v1/accounts", Status: 200, Body: []any{}})
+	assertAPIResponse(t, server, apiResponseFixture{Path: "/api/v1/accounts", Status: 200, Body: []any{}})
 	created := configRequest(t, server, "POST", "/api/v1/accounts",
 		`{"email":"User@GoogleMail.com","password":" private app password ","aliases":[" Billing@Example.com "],"defaultSenderName":" Billing "}`, 201)
 	var account struct {

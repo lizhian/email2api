@@ -3,6 +3,7 @@ package httpapi
 import (
 	"context"
 	"errors"
+	"fmt"
 	"sync/atomic"
 	"time"
 
@@ -114,11 +115,16 @@ func (s *folderSession) runConnection() (healthy bool, problem string) {
 	poll := false
 	for ctx.Err() == nil {
 		s.beginSync()
-		if err := s.syncFolders(ctx, cancel, client, poll); err != nil {
+		failed, err := s.syncFolders(ctx, cancel, client, poll)
+		if err != nil {
 			return healthy, "邮件同步失败"
 		}
 		healthy = true
-		s.setState("connected", &mode, "", true)
+		if failed > 0 {
+			s.setState("warning", &mode, fmt.Sprintf("%d 封邮件未能解析，将重试", failed), true)
+		} else {
+			s.setState("connected", &mode, "", true)
+		}
 		select {
 		case <-s.dirty:
 			poll = false
@@ -126,7 +132,7 @@ func (s *folderSession) runConnection() (healthy bool, problem string) {
 		default:
 		}
 		if idle {
-			if err := s.waitIdle(ctx, cancel, client); err != nil {
+			if err := s.waitIdle(ctx, cancel, client, failed > 0); err != nil {
 				return healthy, "IMAP 长连接已断开"
 			}
 		} else {
@@ -139,38 +145,41 @@ func (s *folderSession) runConnection() (healthy bool, problem string) {
 	return healthy, ""
 }
 
-func (s *folderSession) syncFolders(ctx context.Context, cancel context.CancelFunc, client *imapclient.Client, poll bool) error {
+func (s *folderSession) syncFolders(ctx context.Context, cancel context.CancelFunc, client *imapclient.Client, poll bool) (int, error) {
 	a := s.account
 	work, done := boundIMAP(ctx, cancel, 2*time.Minute)
 	defer done()
 	settings, err := a.supervisor.db.GetSettings(work)
 	if err != nil {
-		return err
+		return 0, err
 	}
+	failed := 0
 	for _, box := range s.boxes {
 		if poll {
 			if err := pollMailbox(client, box.Path); err != nil {
-				return err
+				return 0, err
 			}
 		}
 		selected, err := client.Select(box.Path, &imap.SelectOptions{ReadOnly: true}).Wait()
 		if err != nil {
-			return err
+			return 0, err
 		}
 		unlock, err := a.supervisor.lockMailboxUpdate(work, a.id)
 		if err != nil {
-			return err
+			return 0, err
 		}
-		changes, err := imapmail.SyncSelected(work, a.supervisor.db, client, a.account, box, selected, settings.MaxMessagesPerAccount)
+		changes, skipped, err := imapmail.SyncSelected(work, a.supervisor.db, client, &a.supervisor.options,
+			a.account, box, selected, settings.MaxMessagesPerAccount)
 		if err == nil {
 			a.supervisor.events.messages(changes)
 		}
 		unlock()
 		if err != nil {
-			return err
+			return 0, err
 		}
+		failed += skipped
 	}
-	return nil
+	return failed, nil
 }
 
 func pollMailbox(client *imapclient.Client, path string) error {
@@ -223,7 +232,7 @@ func (s *folderSession) waitPoll(ctx context.Context, client *imapclient.Client)
 	}
 }
 
-func (s *folderSession) waitIdle(ctx context.Context, cancel context.CancelFunc, client *imapclient.Client) error {
+func (s *folderSession) waitIdle(ctx context.Context, cancel context.CancelFunc, client *imapclient.Client, retryPartial bool) error {
 	for ctx.Err() == nil {
 		_, endStart := boundIMAP(ctx, cancel, idleCommandTimeout)
 		command, err := client.Idle()
@@ -240,6 +249,7 @@ func (s *folderSession) waitIdle(ctx context.Context, cancel context.CancelFunc,
 		case <-ctx.Done():
 		case <-client.Closed():
 		case <-timer.C:
+			refresh = retryPartial
 		}
 		timer.Stop()
 

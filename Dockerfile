@@ -2,7 +2,6 @@ FROM --platform=$BUILDPLATFORM node:24-bookworm-slim AS web
 WORKDIR /app
 
 COPY package.json package-lock.json tsconfig.base.json ./
-COPY apps/server/package.json apps/server/package.json
 COPY apps/web/package.json apps/web/package.json
 COPY packages/shared/package.json packages/shared/package.json
 RUN npm ci --workspace @email2api/shared --workspace @email2api/web --include-workspace-root --no-audit --no-fund

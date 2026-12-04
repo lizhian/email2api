@@ -5,13 +5,11 @@ import (
 	"context"
 	"crypto/tls"
 	"encoding/json"
-	"encoding/pem"
 	"fmt"
 	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
-	"os"
 	"path/filepath"
 	"reflect"
 	"strconv"
@@ -24,36 +22,45 @@ import (
 	"github.com/lizhian/email2api/apps/server-go/internal/store"
 )
 
-func TestNodeRuntimeAPIParity(t *testing.T) {
-	dir := t.TempDir()
+func TestRuntimeAPIContract(t *testing.T) {
 	cert, roots := loopbackTLS()
-	certPath := filepath.Join(dir, "loopback.pem")
-	require(t, os.WriteFile(certPath, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: cert.Certificates[0].Certificate[0]}), 0600))
 	imapPort := loopbackIMAP(t, cert, runtimeIMAP)
 	smtpPort := loopbackIMAP(t, nil, func(net.Conn) {})
-	path := filepath.Join(dir, "email2api.db")
-	var reference nodeFixtureData
-	require(t, json.Unmarshal(nodeFixture(t, "runtime-parity", path,
-		"NODE_EXTRA_CA_CERTS="+certPath, "EMAIL2API_TEST_IMAP_PORT="+strconv.Itoa(imapPort),
-		"EMAIL2API_TEST_SMTP_PORT="+strconv.Itoa(smtpPort)), &reference))
-	if len(reference.Responses) != 20 {
-		t.Fatalf("compared %d of 20 API entries", len(reference.Responses))
+	path := filepath.Join(t.TempDir(), "email2api.db")
+	responses := readAPIResponses(t, "runtime-api", "-60001", strconv.Itoa(imapPort), "-60002", strconv.Itoa(smtpPort))
+	if len(responses) != 20 {
+		t.Fatalf("captured %d of 20 API entries", len(responses))
 	}
-	db, err := store.Open(path+".go", token, 10)
+	seedCompatibilityDatabase(t, "runtime", path)
+	db, err := store.Open(path, token, 10)
 	require(t, err)
 	defer db.Close()
+	accounts, err := db.ListAccounts(t.Context())
+	require(t, err)
+	secure := true
+	for _, account := range accounts {
+		_, err := db.UpdateAccount(t.Context(), account.ID, nil, nil, store.AccountOptions{
+			IMAP: &store.IMAPInput{Provider: "custom", MailServerInput: store.MailServerInput{
+				Host: "127.0.0.1", Port: &imapPort, Secure: &secure,
+			}},
+			SMTP: &store.MailServerInput{Host: "127.0.0.1", Port: &smtpPort, Secure: &secure}, SMTPSet: true,
+		})
+		require(t, err)
+		// Only transport ports vary between runs. Keep the captured account timestamps.
+		execFixtureSQL(t, path, "UPDATE accounts SET updated_at = ? WHERE id = ?", account.UpdatedAt, account.ID)
+	}
 	api := httpapi.NewWithOptions(token, db, httpapi.Options{IMAPTLSConfig: &tls.Config{RootCAs: roots}, EventHeartbeat: 15 * time.Millisecond})
 	server := httptest.NewServer(api)
 	defer server.Close()
 	defer api.Close()
 
-	for _, want := range reference.Responses {
+	for _, want := range responses {
 		t.Run(want.Method+" "+want.Path, func(t *testing.T) {
 			status, raw := request(t, server, want.Method, want.Path, "")
 			var denied any
 			require(t, json.Unmarshal(raw, &denied))
 			if status != 401 || !reflect.DeepEqual(denied, want.Unauthorized) {
-				t.Fatalf("Go unauthenticated: %d %s, Node: 401 %v", status, raw, want.Unauthorized)
+				t.Fatalf("unauthenticated: %d %s, want 401 %v", status, raw, want.Unauthorized)
 			}
 			var got any
 			if want.Headers != nil {
@@ -84,7 +91,7 @@ func TestNodeRuntimeAPIParity(t *testing.T) {
 				}
 			}
 			if status != want.Status || !reflect.DeepEqual(got, want.Body) {
-				t.Errorf("Go: %d %+v, Node: %d %+v", status, got, want.Status, want.Body)
+				t.Errorf("got %d %+v, want %d %+v", status, got, want.Status, want.Body)
 			}
 		})
 	}
@@ -110,7 +117,7 @@ func normalizeRuntimeAccount(t *testing.T, body any, created bool) {
 	}
 }
 
-func runtimeGoEvents(t *testing.T, server *httptest.Server, want nodeResponse) (int, any) {
+func runtimeGoEvents(t *testing.T, server *httptest.Server, want apiResponseFixture) (int, any) {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
@@ -122,7 +129,7 @@ func runtimeGoEvents(t *testing.T, server *httptest.Server, want nodeResponse) (
 	defer response.Body.Close()
 	for name, value := range want.Headers {
 		if got := response.Header.Get(name); got != value {
-			t.Errorf("SSE header %s: Go %q, Node %q", name, got, value)
+			t.Errorf("SSE header %s: got %q, want %q", name, got, value)
 		}
 	}
 	reader := bufio.NewReader(response.Body)

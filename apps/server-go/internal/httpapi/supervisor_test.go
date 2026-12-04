@@ -57,6 +57,10 @@ func TestSupervisorStartsSavedAccountAndKeepsIndependentIdleSessions(t *testing.
 				header := "BODY[" + strings.TrimSuffix(fields, ")")
 				reply = fixtureMetadata(1, 42, "03 Nov 2026", header, readInbox.Load()) + tag + " OK metadata\r\n"
 			case "UID":
+				if args == "FETCH 42 (UID BODYSTRUCTURE)" {
+					reply = fixtureStructure(tag, 1, "42")
+					break
+				}
 				reply = "* 1 FETCH (UID 42 " + fixtureLiteral("1", "body") + " " + fixtureLiteral("2.1", "<p>body</p>") +
 					" " + fixtureLiteral("2.2", "iVBORw0KGgo=") + ")\r\n" + tag + " OK body\r\n"
 			case "IDLE":

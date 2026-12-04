@@ -44,14 +44,14 @@ docker compose up -d --build
 
 ### 镜像标签
 
-- `latest`：`main` 分支的最新构建。
-- `sha-<短提交哈希>`：每次发布对应的不可变提交版本。
-- `1.2.3`、`1.2`、`1`：稳定标签 `v1.2.3` 对应的完整、次版本和主版本别名。
-- `1.2.3-rc.1`：预发布版本，只发布完整预发布标签和 `sha-*`，不会覆盖稳定版本别名。
+推送到 `main` 后，GitHub Actions 自动构建并发布 `linux/amd64` 和 `linux/arm64` 镜像。也可以在 Actions 中手动运行 `main` 的发布流程。
+
+- `latest` 指向最新成功发布的镜像，每次发布都会更新。
+- `YYYYMMDD` 使用北京时间的构建日期，例如 `20261204`。同一天再次发布时会覆盖该标签。
 
 ## 本地开发
 
-要求 Go 1.26 或更高版本及 Node.js 22 或更高版本，推荐使用 Node.js 24。
+后端要求 Go 1.26 或更高版本。管理端构建和测试要求 Node.js 22 或更高版本，推荐使用 Node.js 24。
 
 ```bash
 npm ci
@@ -71,7 +71,7 @@ npm run build
 
 构建后，在仓库根目录保留相同的 Token 和数据目录环境变量，运行 `npm start`。Go 在 `http://localhost:3000` 同源提供 API 和构建后的管理端。
 
-数据库升级、Node 回滚命令和验收边界见 [Go 运行与回滚](apps/server-go/README.md)。
+数据库兼容范围及镜像回滚见 [Go 运行与回滚](apps/server-go/README.md)。
 
 ## 环境变量
 

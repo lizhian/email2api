@@ -81,6 +81,7 @@ type MailboxWindow struct {
 	Path, Kind string
 	Validity   uint32
 	Messages   []IncomingMessage
+	Partial    bool
 	bodies     *mailboxBodies
 }
 
@@ -117,7 +118,7 @@ func (s *Store) SaveMailboxWindow(ctx context.Context, expected StoredAccount, w
 	if err := s.saveMailbox(ctx, tx, account, window, &changes); err != nil {
 		return nil, err
 	}
-	if window.Kind == "inbox" || window.Kind == "junk" {
+	if !window.Partial && (window.Kind == "inbox" || window.Kind == "junk") {
 		// Replace an old system path only after the new window has succeeded.
 		var stale []string
 		rows, err := tx.QueryContext(ctx, `SELECT mailbox_key FROM folders WHERE account_id = ? AND kind = ? AND mailbox_key != ?`,

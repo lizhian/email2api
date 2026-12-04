@@ -39,6 +39,115 @@ func TestIMAPRoutesRequireBearer(t *testing.T) {
 	}
 }
 
+func TestSyncRecoversMalformedBodyStructure(t *testing.T) {
+	tlsConfig, roots := loopbackTLS()
+	var recoverOriginal atomic.Bool
+	const badStructure = `(("TEXT" "PLAIN" ("CHARSET" ""UTF-8"") NIL NIL "8BIT" 20 1) "ALTERNATIVE")`
+	const goodStructure = `("TEXT" "PLAIN" ("CHARSET" "UTF-8") NIL NIL "8BIT" 20 1)`
+	const original = "MIME-Version: 1.0\r\nContent-Type: multipart/mixed; boundary=fixture\r\n\r\n" +
+		"--fixture\r\nContent-Type: text/html; charset=\"\"UTF-8\"\"\r\n\r\n<p>recovered</p><script>bad()</script>\r\n" +
+		"--fixture\r\nContent-Type: application/pdf\r\nContent-Disposition: attachment; filename=invoice.pdf\r\n\r\n%PDF-fixture\r\n" +
+		"--fixture--\r\n"
+	port := mailActionIMAP(t, tlsConfig, func(_ net.Conn, _ *bufio.Reader, tag, mailbox, command string) string {
+		if strings.HasPrefix(command, "LIST ") {
+			return "* LIST () \"/\" INBOX\r\n* LIST (\\Junk) \"/\" Spam\r\n" + tag + " OK listed\r\n"
+		}
+		if strings.HasPrefix(command, "FETCH ") {
+			_, fields, _ := strings.Cut(command, "BODY.PEEK[")
+			header := "BODY[" + strings.TrimSuffix(fields, ")")
+			var response strings.Builder
+			for seq := 1; seq <= 3; seq++ {
+				uid := 41 + seq
+				if mailbox == "Spam" {
+					uid += 100
+				}
+				row := fixtureMetadata(seq, uid, "03 Nov 2026", header, false)
+				if strings.Contains(command, " BODYSTRUCTURE ") {
+					end := strings.Index(row, " "+header+" {")
+					structure := goodStructure
+					if uid == 43 {
+						structure = badStructure
+					}
+					row = row[:end] + " BODYSTRUCTURE " + structure + row[end:]
+				}
+				response.WriteString(row)
+			}
+			return response.String() + tag + " OK metadata\r\n"
+		}
+		var uid int
+		if _, err := fmt.Sscanf(command, "UID FETCH %d", &uid); err != nil {
+			t.Errorf("unexpected command: %s", command)
+			return tag + " BAD unexpected command\r\n"
+		}
+		switch {
+		case strings.HasSuffix(command, "(UID BODYSTRUCTURE)"):
+			structure := goodStructure
+			if uid == 43 {
+				structure = badStructure
+			}
+			return fmt.Sprintf("* 1 FETCH (UID %d BODYSTRUCTURE %s)\r\n%s OK structure\r\n", uid, structure, tag)
+		case strings.Contains(command, "BODY.PEEK[]<0."):
+			if uid != 43 {
+				t.Errorf("raw fetch used for normal UID %d", uid)
+			}
+			raw := original
+			if !recoverOriginal.Load() {
+				raw = "Content-Type: multipart/mixed\r\n\r\nmissing boundary"
+			}
+			return fmt.Sprintf("* 2 FETCH (UID %d BODY[]<0> {%d}\r\n%s)\r\n%s OK original\r\n", uid, len(raw), raw, tag)
+		case strings.HasSuffix(command, "(UID BODY.PEEK[1])"):
+			return fmt.Sprintf("* 1 FETCH (UID %d %s)\r\n%s OK text\r\n", uid, fixtureLiteral("1", "normal body"), tag)
+		default:
+			t.Errorf("unexpected FETCH: %s", command)
+			return tag + " BAD unexpected command\r\n"
+		}
+	})
+	window := mailActionWindow("INBOX", "inbox", 7, 43)
+	window.Messages[0].Content.Text = "previously cached body"
+	_, server, id, ids := mailActionHTTP(t, roots, port, []store.MailboxWindow{window})
+	stream, stop := openEvents(t, server, id)
+	defer stop()
+	syncPath := "/api/v1/accounts/" + id + "/sync"
+	configRequest(t, server, "POST", syncPath, "", 202)
+	awaitFrame(t, stream, "event: account.changed", `"status":"warning"`)
+	if accounts := configRequest(t, server, "GET", "/api/v1/accounts", "", 200); !strings.Contains(string(accounts), "1 封邮件未能解析，将重试") {
+		t.Fatalf("partial sync warning missing: %s", accounts)
+	}
+	messagePath := "/api/v1/messages/" + ids["43"]
+	if body := configRequest(t, server, "GET", messagePath, "", 200); !strings.Contains(string(body), "previously cached body") {
+		t.Fatalf("failed retry changed cached content: %s", body)
+	}
+	body := configRequest(t, server, "GET", "/api/v1/messages?view=unread", "", 200)
+	if !strings.Contains(string(body), "Café receipt 42") || !strings.Contains(string(body), "Café receipt 44") {
+		t.Fatalf("bad MIME blocked adjacent messages: %s", body)
+	}
+	recoverOriginal.Store(true)
+	configRequest(t, server, "POST", syncPath, "", 202)
+	awaitFrame(t, stream, "event: account.changed", `"status":"connected"`)
+	var page store.MessagePage
+	require(t, json.Unmarshal(configRequest(t, server, "GET", "/api/v1/messages?view=unread", "", 200), &page))
+	for _, uid := range []int{42, 43, 44} {
+		i := slices.IndexFunc(page.Items, func(item store.MessageSummary) bool {
+			return item.Subject == fmt.Sprintf("Café receipt %d", uid)
+		})
+		if i < 0 {
+			t.Fatalf("UID %d did not sync as unread: %+v", uid, page.Items)
+		}
+		if uid == 43 {
+			if page.Items[i].ID != ids["43"] {
+				t.Fatal("retry replaced the cached message ID")
+			}
+			var detail store.MessageDetail
+			body := configRequest(t, server, "GET", "/api/v1/messages/"+page.Items[i].ID, "", 200)
+			require(t, json.Unmarshal(body, &detail))
+			if detail.HTML == nil || *detail.HTML != "<p>recovered</p>" || len(detail.Attachments) != 1 ||
+				detail.Attachments[0].Filename != "invoice.pdf" {
+				t.Fatalf("raw MIME fallback did not preserve sanitized content and attachment: %s", body)
+			}
+		}
+	}
+}
+
 func TestManualIMAPSyncAndEvents(t *testing.T) {
 	tlsConfig, roots := loopbackTLS()
 	var phase atomic.Int32
@@ -165,7 +274,8 @@ func TestManualIMAPSyncAndEvents(t *testing.T) {
 					t.Errorf("fetched a body again for a cached UID: %q", args)
 					return
 				}
-				if !strings.HasSuffix(args, "(UID BODY.PEEK[1] BODY.PEEK[2.1] BODY.PEEK[2.2])") {
+				structure := strings.HasSuffix(args, "(UID BODYSTRUCTURE)")
+				if !structure && !strings.HasSuffix(args, "(UID BODY.PEEK[1] BODY.PEEK[2.1] BODY.PEEK[2.2])") {
 					t.Errorf("unexpected body FETCH: %q", args)
 					return
 				}
@@ -174,6 +284,10 @@ func TestManualIMAPSyncAndEvents(t *testing.T) {
 				if seq == 0 {
 					t.Errorf("unexpected UID %s", fields[1])
 					return
+				}
+				if structure {
+					reply = fixtureStructure(tag, seq, fields[1])
+					break
 				}
 				reply = fmt.Sprintf("* %d FETCH (UID %s ", seq, fields[1]) +
 					fixtureLiteral("1", "Caf=E9 verification code: AB12CD") + " " + fixtureLiteral("2.1", fixtureHTML)
@@ -377,11 +491,20 @@ func TestManualIMAPSyncAndEvents(t *testing.T) {
 		}
 	}
 	closeService()
-	var nodeDetail, goDetail any
-	require(t, json.Unmarshal(finalDetail, &goDetail))
-	require(t, json.Unmarshal(nodeFixture(t, "read-synced", pathDB), &nodeDetail))
-	if !reflect.DeepEqual(nodeDetail, goDetail) {
-		t.Fatal("Node returned different message detail after reopening Go's cache")
+	reopened, err := store.Open(pathDB, token, 10)
+	require(t, err)
+	defer reopened.Close()
+	var beforeReopen store.MessageDetail
+	require(t, json.Unmarshal(finalDetail, &beforeReopen))
+	detailAfterReopen, err := reopened.GetMessage(t.Context(), beforeReopen.ID)
+	require(t, err)
+	if !reflect.DeepEqual(detailAfterReopen, beforeReopen) {
+		t.Fatal("reopening the cache changed the synchronized message detail")
+	}
+	_, location, attachment, err := reopened.AttachmentLocation(t.Context(), beforeReopen.ID, *beforeReopen.Attachments[0].ID)
+	require(t, err)
+	if location.Path != "INBOX" || location.UID != 43 || location.Validity != "8" || attachment.Part != "3" || attachment.Encoding != "base64" {
+		t.Fatalf("reopening the cache changed the attachment reference: %+v %+v", location, attachment)
 	}
 }
 
@@ -398,14 +521,18 @@ func fixtureMetadata(seq, uid int, date, header string, seen bool) string {
 	if seen {
 		flags, forwarding = "\\Seen", "Resent-Sender: Relay <relay@example.test>\r\n\r\n"
 	}
+	return fmt.Sprintf(`* %d FETCH (UID %d FLAGS (%s) INTERNALDATE "%s 12:00:00 +0000" ENVELOPE ("%s 12:00:00 +0000" "=?UTF-8?Q?Caf=C3=A9_receipt_%d?=" (("Sender" NIL "sender" "example.test")) NIL NIL ((NIL NIL "route" "example.test")) NIL NIL NIL NIL) %s {%d}`+"\r\n%s)\r\n",
+		seq, uid, flags, strings.ReplaceAll(date, " ", "-"), date, uid, header, len(forwarding), forwarding)
+}
+
+func fixtureStructure(tag string, seq int, uid string) string {
 	structure := `(("TEXT" "PLAIN" ("CHARSET" "iso-8859-1") NIL NIL "QUOTED-PRINTABLE" 34 1 NIL NIL)
 (("TEXT" "HTML" ("CHARSET" "UTF-8") NIL NIL "8BIT" 900 1 NIL NIL)
 ("IMAGE" "PNG" NIL "<LOGO@example.test>" NIL "BASE64" 12 NIL ("INLINE" ("FILENAME" "logo.png")))
 ("IMAGE" "SVG+XML" NIL "<svg@example.test>" NIL "8BIT" 10 NIL ("INLINE" NIL)) "RELATED" NIL NIL)
 ("APPLICATION" "PDF" NIL NIL NIL "BASE64" 513 NIL ("ATTACHMENT" ("FILENAME" "facture.pdf"))) "MIXED" NIL NIL)`
 	structure = strings.ReplaceAll(structure, "\n", "")
-	return fmt.Sprintf(`* %d FETCH (UID %d FLAGS (%s) INTERNALDATE "%s 12:00:00 +0000" ENVELOPE ("%s 12:00:00 +0000" "=?UTF-8?Q?Caf=C3=A9_receipt_%d?=" (("Sender" NIL "sender" "example.test")) NIL NIL ((NIL NIL "route" "example.test")) NIL NIL NIL NIL) BODYSTRUCTURE %s %s {%d}`+"\r\n%s)\r\n",
-		seq, uid, flags, strings.ReplaceAll(date, " ", "-"), date, uid, structure, header, len(forwarding), forwarding)
+	return fmt.Sprintf("* %d FETCH (UID %s BODYSTRUCTURE %s)\r\n%s OK structure\r\n", seq, uid, structure, tag)
 }
 
 func fixtureLiteral(part, data string) string {

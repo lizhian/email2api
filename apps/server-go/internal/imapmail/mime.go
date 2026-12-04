@@ -124,14 +124,18 @@ func attachment(path []int, filename, kind, encoding string, size *uint32) mailc
 	if !mimeType.MatchString(kind) {
 		kind = "application/octet-stream"
 	}
+	part := sectionNumber(path)
+	digest := sha256.Sum256([]byte(part))
+	return mailcontent.Attachment{ID: base64.RawURLEncoding.EncodeToString(digest[:12]), Part: part,
+		Filename: filename, ContentType: kind, Size: size, Encoding: strings.ToLower(encoding)}
+}
+
+func sectionNumber(path []int) string {
 	var sections []string
 	for _, number := range path {
 		sections = append(sections, strconv.Itoa(number))
 	}
-	part := strings.Join(sections, ".")
-	digest := sha256.Sum256([]byte(part))
-	return mailcontent.Attachment{ID: base64.RawURLEncoding.EncodeToString(digest[:12]), Part: part,
-		Filename: filename, ContentType: kind, Size: size, Encoding: strings.ToLower(encoding)}
+	return strings.Join(sections, ".")
 }
 
 func rasterType(kind string) bool {
@@ -191,17 +195,8 @@ func fetchContent(client *imapclient.Client, row metadata, plan bodyPlan) (*mail
 	if plan.textBytes > maxMessageTextBytes {
 		return nil, errBodySize
 	}
-	env := row.envelope
-	subject := strings.TrimSpace(env.Subject)
-	if subject == "" {
-		subject = "（无主题）"
-	}
-	content := &mailcontent.Content{
-		HTMLPolicyVersion: mailcontent.HTMLPolicyVersion, AttachmentMetadataVersion: mailcontent.AttachmentMetadataVersion,
-		Subject: subject, From: addresses(env.From), To: addresses(env.To), CC: addresses(env.Cc), Attachments: plan.attachments,
-	}
 	if len(plan.parts) == 0 {
-		return content, nil
+		return renderContent(row, plan, nil)
 	}
 	var sections []*imap.FetchItemBodySection
 	for _, part := range plan.parts {
@@ -255,10 +250,23 @@ func fetchContent(client *imapclient.Client, row metadata, plan bodyPlan) (*mail
 	if uid != row.uid || extra {
 		return nil, errIncompleteFetch
 	}
+	return renderContent(row, plan, data)
+}
+
+func renderContent(row metadata, plan bodyPlan, data [][]byte) (*mailcontent.Content, error) {
+	env := row.envelope
+	subject := strings.TrimSpace(env.Subject)
+	if subject == "" {
+		subject = "（无主题）"
+	}
+	content := &mailcontent.Content{
+		HTMLPolicyVersion: mailcontent.HTMLPolicyVersion, AttachmentMetadataVersion: mailcontent.AttachmentMetadataVersion,
+		Subject: subject, From: addresses(env.From), To: addresses(env.To), CC: addresses(env.Cc), Attachments: plan.attachments,
+	}
 	var text, rich strings.Builder
 	images := make(map[string]string)
 	imageBytes := 0
-	textRemaining = maxMessageTextBytes
+	textRemaining := maxMessageTextBytes
 	for i, part := range plan.parts {
 		if data[i] == nil {
 			return nil, errIncompleteFetch

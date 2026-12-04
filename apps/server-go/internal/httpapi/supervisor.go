@@ -282,6 +282,14 @@ func (a *accountWorker) publishHealth(synced bool) {
 		switch {
 		case slices.ContainsFunc(a.sessions[1:], func(s *folderSession) bool { return s.status == "connecting" }):
 			status = "connecting"
+		case slices.ContainsFunc(a.sessions[1:], func(s *folderSession) bool {
+			if s.status == "warning" {
+				problem = s.problem
+				return true
+			}
+			return false
+		}):
+			status = "warning"
 		case a.warning != "":
 			status, problem = "warning", a.warning
 		default:
