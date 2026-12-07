@@ -1,7 +1,10 @@
 package mailcontent
 
 import (
+	"bytes"
+	"encoding/base64"
 	"io"
+	"mime"
 	"net/url"
 	"regexp"
 	"slices"
@@ -11,7 +14,11 @@ import (
 	"golang.org/x/net/html"
 )
 
-const HTMLPolicyVersion = 2
+const (
+	HTMLPolicyVersion       = 3
+	maxInlineImageBytes     = 2 << 20
+	maxDataURLMetadataBytes = 256
+)
 
 const allowedTags = " a address article aside b big blockquote br center code col colgroup dd div dl dt em figcaption figure font footer h1 h2 h3 h4 h5 h6 header hr i img li main ol p pre s section small span strike strong style sub sup table tbody td tfoot th thead tr u ul "
 const hiddenTags = " script textarea option title iframe object svg math template xmp noembed noframes noscript "
@@ -35,7 +42,7 @@ func NormalizeCID(value string) string {
 	return strings.TrimSpace(strings.TrimSuffix(strings.TrimPrefix(value, "<"), ">"))
 }
 
-// CleanHTML accepts only raster image URLs generated from fetched MIME parts.
+// CleanHTML embeds validated raster data URLs and raster images from fetched MIME parts.
 func CleanHTML(value string, images map[string]string) string {
 	tokens := html.NewTokenizer(strings.NewReader(value))
 	inline := &inlineImages{images: images, remaining: 10 << 20}
@@ -111,7 +118,7 @@ func CleanHTML(value string, images map[string]string) string {
 					writeAttr(&out, "data-safe-href", link)
 				}
 			case key == "src" && tag == "img":
-				if image := inline.cid(value); image != "" {
+				if image := inline.image(value); image != "" {
 					writeAttr(&out, "src", image)
 				} else if link := safeURL(value, false); link != "" {
 					writeAttr(&out, "data-remote-src", link)
@@ -177,14 +184,102 @@ type inlineImages struct {
 }
 
 func (i *inlineImages) cid(value string) string {
-	if strings.HasPrefix(strings.ToLower(strings.TrimSpace(value)), "cid:") {
-		image := i.images[NormalizeCID(value)]
-		if len(image) <= i.remaining {
-			i.remaining -= len(image)
-			return image
-		}
+	trimmed := strings.TrimSpace(value)
+	if len(trimmed) >= 4 && strings.EqualFold(trimmed[:4], "cid:") {
+		return i.take(i.images[NormalizeCID(trimmed)])
 	}
 	return ""
+}
+
+func (i *inlineImages) image(value string) string {
+	if image := i.cid(value); image != "" {
+		return image
+	}
+	value = strings.TrimLeftFunc(value, unicode.IsSpace)
+	scheme, rest, ok := strings.Cut(value, ":")
+	if !ok || !strings.EqualFold(scheme, "data") {
+		return ""
+	}
+	return i.take(parseRasterDataURL(rest, i.remaining))
+}
+
+func (i *inlineImages) take(image string) string {
+	if image == "" || len(image) > i.remaining {
+		return ""
+	}
+	i.remaining -= len(image)
+	return image
+}
+
+func RasterType(kind string) bool {
+	switch kind {
+	case "image/png", "image/jpeg", "image/gif", "image/webp":
+		return true
+	}
+	return false
+}
+
+func RasterDataURL(kind string, data []byte) string {
+	var valid bool
+	switch kind {
+	case "image/png":
+		valid = bytes.HasPrefix(data, []byte("\x89PNG\r\n\x1a\n"))
+	case "image/jpeg":
+		valid = bytes.HasPrefix(data, []byte("\xff\xd8\xff"))
+	case "image/gif":
+		valid = bytes.HasPrefix(data, []byte("GIF87a")) || bytes.HasPrefix(data, []byte("GIF89a"))
+	case "image/webp":
+		valid = len(data) >= 12 && string(data[:4]) == "RIFF" && string(data[8:12]) == "WEBP"
+	}
+	if !valid {
+		return ""
+	}
+	return "data:" + kind + ";base64," + base64.StdEncoding.EncodeToString(data)
+}
+
+func parseRasterDataURL(value string, remaining int) string {
+	head := value[:min(len(value), maxDataURLMetadataBytes+1)]
+	comma := strings.IndexByte(head, ',')
+	if comma < 0 {
+		return ""
+	}
+	metadata, payload := value[:comma], value[comma+1:]
+	encoding := strings.LastIndexByte(metadata, ';')
+	if encoding < 0 || !strings.EqualFold(strings.Trim(metadata[encoding+1:], " \t"), "base64") {
+		return ""
+	}
+	kind, _, err := mime.ParseMediaType(metadata[:encoding])
+	if kind == "image/jpg" {
+		kind = "image/jpeg"
+	}
+	if err != nil || !RasterType(kind) {
+		return ""
+	}
+	maxEncoded := min(base64.StdEncoding.EncodedLen(maxInlineImageBytes), remaining-len("data:")-len(kind)-len(";base64,"))
+	if maxEncoded <= 0 {
+		return ""
+	}
+	var encoded strings.Builder
+	for j := range len(payload) {
+		switch payload[j] {
+		case ' ', '\t', '\r', '\n':
+			continue
+		}
+		if encoded.Len() == maxEncoded {
+			return ""
+		}
+		encoded.WriteByte(payload[j])
+	}
+	clean := encoded.String()
+	padding := len(clean) - len(strings.TrimRight(clean, "="))
+	if len(clean) == 0 || len(clean)%4 != 0 || padding > 2 || base64.StdEncoding.DecodedLen(len(clean))-padding > maxInlineImageBytes {
+		return ""
+	}
+	data, err := base64.StdEncoding.Strict().DecodeString(clean)
+	if err != nil {
+		return ""
+	}
+	return RasterDataURL(kind, data)
 }
 
 var (

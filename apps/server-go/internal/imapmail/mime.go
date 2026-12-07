@@ -88,7 +88,7 @@ func planBody(root imap.BodyStructure) bodyPlan {
 			(disposition == "inline" || (cid != "" && (related || filename == "")))
 		section := &imap.FetchItemBodySection{Part: append([]int(nil), path...), Peek: true}
 		if inline {
-			if cid != "" && rasterType(kind) && part.Size > 0 && part.Size <= maxImageBytes &&
+			if cid != "" && mailcontent.RasterType(kind) && part.Size > 0 && part.Size <= maxImageBytes &&
 				imageCount < 32 && imageBytes+int(part.Size) <= maxImagesBytes {
 				plan.parts = append(plan.parts, bodyPart{section, kind, part.Encoding, "", cid})
 				imageCount++
@@ -136,32 +136,6 @@ func sectionNumber(path []int) string {
 		sections = append(sections, strconv.Itoa(number))
 	}
 	return strings.Join(sections, ".")
-}
-
-func rasterType(kind string) bool {
-	switch kind {
-	case "image/png", "image/jpeg", "image/gif", "image/webp":
-		return true
-	}
-	return false
-}
-
-func rasterURL(kind string, data []byte) string {
-	var valid bool
-	switch kind {
-	case "image/png":
-		valid = bytes.HasPrefix(data, []byte("\x89PNG\r\n\x1a\n"))
-	case "image/jpeg":
-		valid = bytes.HasPrefix(data, []byte("\xff\xd8\xff"))
-	case "image/gif":
-		valid = bytes.HasPrefix(data, []byte("GIF87a")) || bytes.HasPrefix(data, []byte("GIF89a"))
-	case "image/webp":
-		valid = len(data) >= 12 && string(data[:4]) == "RIFF" && string(data[8:12]) == "WEBP"
-	}
-	if !valid {
-		return ""
-	}
-	return "data:" + kind + ";base64," + base64.StdEncoding.EncodeToString(data)
 }
 
 func decodePart(data []byte, part bodyPart, limit int) ([]byte, error) {
@@ -288,7 +262,7 @@ func renderContent(row metadata, plan bodyPlan, data [][]byte) (*mailcontent.Con
 			decoded = data[i]
 		}
 		if part.cid != "" {
-			if uri := rasterURL(part.kind, decoded); uri != "" {
+			if uri := mailcontent.RasterDataURL(part.kind, decoded); uri != "" {
 				images[part.cid] = uri
 				imageBytes += len(decoded)
 			}
