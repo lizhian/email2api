@@ -143,7 +143,7 @@ func readWindow(ctx context.Context, db *store.Store, client *imapclient.Client,
 			displayTime = known.DisplayTime
 		}
 		message := store.IncomingMessage{UID: uint32(row.uid), Read: row.read, DisplayTime: displayTime}
-		row.needsBody = known.HTML != mailcontent.HTMLPolicyVersion
+		row.needsBody = known.HTML != mailcontent.HTMLPolicyVersion || known.CorruptBody
 		row.needsAttachments = known.Attachments != mailcontent.AttachmentMetadataVersion
 		if row.needsBody || known.Classification != mailcontent.ClassificationVersion {
 			message.Headers = row.headers

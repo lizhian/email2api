@@ -52,6 +52,7 @@ type CachedVersions struct {
 	HTML           int    `json:"htmlPolicyVersion"`
 	Attachments    int    `json:"attachmentMetadataVersion"`
 	Classification int    `json:"classificationVersion"`
+	CorruptBody    bool   `json:"-"`
 }
 
 func (s *Store) MailboxVersions(ctx context.Context, accountID, path string, validity uint32) (map[uint32]CachedVersions, error) {
@@ -65,14 +66,27 @@ func (s *Store) MailboxVersions(ctx context.Context, accountID, path string, val
 	for rows.Next() {
 		var uid uint32
 		var encrypted ciphertext
-		var versions CachedVersions
-		if err := rows.Scan(&uid, &versions.DisplayTime, &encrypted); err != nil {
+		var displayTime string
+		if err := rows.Scan(&uid, &displayTime, &encrypted); err != nil {
 			return nil, err
 		}
-		if err := s.crypto.decrypt(encrypted, &versions); err != nil {
+		var cached struct {
+			HTML           int     `json:"htmlPolicyVersion"`
+			Attachments    int     `json:"attachmentMetadataVersion"`
+			Classification int     `json:"classificationVersion"`
+			Text           string  `json:"text"`
+			HTMLBody       *string `json:"html"`
+		}
+		if err := s.crypto.decrypt(encrypted, &cached); err != nil {
 			return nil, err
 		}
-		result[uid] = versions
+		result[uid] = CachedVersions{
+			DisplayTime:    displayTime,
+			HTML:           cached.HTML,
+			Attachments:    cached.Attachments,
+			Classification: cached.Classification,
+			CorruptBody:    strings.ContainsRune(cached.Text, 0) || (cached.HTMLBody != nil && strings.ContainsRune(*cached.HTMLBody, 0)),
+		}
 	}
 	return result, rows.Err()
 }

@@ -80,7 +80,11 @@ func parseOriginal(row metadata, data []byte) (*mailcontent.Content, error) {
 	}
 	bodies := make([][]byte, len(plan.parts))
 	for i, part := range plan.parts {
-		bodies[i] = parts.data[sectionNumber(part.section.Part)]
+		key := sectionNumber(part.section.Part)
+		if key == "" && part.section.Specifier == imap.PartSpecifierText {
+			key = "1"
+		}
+		bodies[i] = parts.data[key]
 	}
 	return renderContent(row, plan, bodies)
 }

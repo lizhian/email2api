@@ -76,7 +76,9 @@ func planBody(root imap.BodyStructure) bodyPlan {
 			return
 		}
 		part := node.(*imap.BodyStructureSinglePart)
+		section := &imap.FetchItemBodySection{Part: append([]int(nil), path...), Peek: true}
 		if len(path) == 0 {
+			section.Specifier = imap.PartSpecifierText
 			path = []int{1}
 		}
 		filename := strings.TrimSpace(part.Filename())
@@ -86,7 +88,6 @@ func planBody(root imap.BodyStructure) bodyPlan {
 		cid := mailcontent.NormalizeCID(part.ID)
 		inline := strings.HasPrefix(kind, "image/") && disposition != "attachment" &&
 			(disposition == "inline" || (cid != "" && (related || filename == "")))
-		section := &imap.FetchItemBodySection{Part: append([]int(nil), path...), Peek: true}
 		if inline {
 			if cid != "" && mailcontent.RasterType(kind) && part.Size > 0 && part.Size <= maxImageBytes &&
 				imageCount < 32 && imageBytes+int(part.Size) <= maxImagesBytes {
@@ -149,6 +150,8 @@ func decodePart(data []byte, part bodyPart, limit int) ([]byte, error) {
 			}
 			return r
 		}, data)
+		// Some IMAP servers append NUL padding to the body literal.
+		data = bytes.TrimRight(data, "\x00")
 		reader = base64.NewDecoder(base64.StdEncoding, bytes.NewReader(data))
 	case "quoted-printable":
 		reader = quotedprintable.NewReader(reader)
@@ -269,6 +272,7 @@ func renderContent(row metadata, plan bodyPlan, data [][]byte) (*mailcontent.Con
 			continue
 		}
 		value := strings.ToValidUTF8(string(decoded), "\uFFFD")
+		value = strings.ReplaceAll(value, "\x00", "")
 		textRemaining -= len(value)
 		if textRemaining < 0 {
 			return nil, errBodySize

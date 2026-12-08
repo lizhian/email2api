@@ -22,6 +22,7 @@ import (
 	"time"
 
 	"github.com/lizhian/email2api/apps/server-go/internal/httpapi"
+	"github.com/lizhian/email2api/apps/server-go/internal/mailcontent"
 	"github.com/lizhian/email2api/apps/server-go/internal/store"
 )
 
@@ -95,8 +96,8 @@ func TestSyncRecoversMalformedBodyStructure(t *testing.T) {
 				raw = "Content-Type: multipart/mixed\r\n\r\nmissing boundary"
 			}
 			return fmt.Sprintf("* 2 FETCH (UID %d BODY[]<0> {%d}\r\n%s)\r\n%s OK original\r\n", uid, len(raw), raw, tag)
-		case strings.HasSuffix(command, "(UID BODY.PEEK[1])"):
-			return fmt.Sprintf("* 1 FETCH (UID %d %s)\r\n%s OK text\r\n", uid, fixtureLiteral("1", "normal body"), tag)
+		case strings.HasSuffix(command, "(UID BODY.PEEK[TEXT])"):
+			return fmt.Sprintf("* 1 FETCH (UID %d %s)\r\n%s OK text\r\n", uid, fixtureLiteral("TEXT", "normal body"), tag)
 		default:
 			t.Errorf("unexpected FETCH: %s", command)
 			return tag + " BAD unexpected command\r\n"
@@ -145,6 +146,91 @@ func TestSyncRecoversMalformedBodyStructure(t *testing.T) {
 				t.Fatalf("raw MIME fallback did not preserve sanitized content and attachment: %s", body)
 			}
 		}
+	}
+}
+
+func TestSyncHealsNULCorruptedExmailCache(t *testing.T) {
+	const encoded = "PHA+xvPStc6i0MXTys/ktcfCvMzh0NE8L3A+PHNjcmlwdD5iYWQoKTwvc2NyaXB0Pg=="
+	const decoded = "企业微信邮箱登录提醒"
+	const body = encoded + "\r\n\x00"
+	embeddedNUL := encoded[:4] + "\x00" + encoded[4:]
+	tlsConfig, roots := loopbackTLS()
+	var metadata, structures, bodies atomic.Int32
+	port := mailActionIMAP(t, tlsConfig, func(_ net.Conn, _ *bufio.Reader, tag, mailbox, command string) string {
+		switch {
+		case strings.HasPrefix(command, "LIST "):
+			return "* LIST () \"/\" INBOX\r\n" + tag + " OK listed\r\n"
+		case mailbox == "INBOX" && strings.HasPrefix(command, "FETCH 1:3 ") && strings.Contains(command, "BODY.PEEK[HEADER.FIELDS"):
+			metadata.Add(1)
+			_, fields, _ := strings.Cut(command, "BODY.PEEK[")
+			header := "BODY[" + strings.TrimSuffix(fields, ")")
+			var rows strings.Builder
+			for uid := 1; uid <= 3; uid++ {
+				rows.WriteString(fixtureMetadata(uid, uid, "03 Nov 2026", header, false))
+			}
+			return rows.String() + tag + " OK metadata\r\n"
+		case command == "UID FETCH 1 (UID BODYSTRUCTURE)":
+			structures.Add(1)
+			return fmt.Sprintf("* 1 FETCH (UID 1 BODYSTRUCTURE (\"TEXT\" \"HTML\" (\"CHARSET\" \"GB18030\") NIL NIL \"BASE64\" %d 1))\r\n%s OK structure\r\n", len(body), tag)
+		case command == "UID FETCH 3 (UID BODYSTRUCTURE)":
+			structures.Add(1)
+			return fmt.Sprintf("* 3 FETCH (UID 3 BODYSTRUCTURE (\"TEXT\" \"PLAIN\" NIL NIL NIL \"BASE64\" %d 1))\r\n%s OK structure\r\n", len(embeddedNUL), tag)
+		case command == "UID FETCH 1 (UID BODY.PEEK[TEXT])":
+			bodies.Add(1)
+			return fmt.Sprintf("* 1 FETCH (UID 1 %s)\r\n%s OK text\r\n", fixtureLiteral("TEXT", body), tag)
+		case command == "UID FETCH 3 (UID BODY.PEEK[TEXT])":
+			bodies.Add(1)
+			return fmt.Sprintf("* 3 FETCH (UID 3 %s)\r\n%s OK text\r\n", fixtureLiteral("TEXT", embeddedNUL), tag)
+		default:
+			t.Errorf("unexpected IMAP command in %s: %s", mailbox, command)
+			return tag + " BAD unexpected command\r\n"
+		}
+	})
+	window := mailActionWindow("INBOX", "inbox", 7, 1)
+	window.Messages = append(window.Messages,
+		mailActionWindow("INBOX", "inbox", 7, 2).Messages[0],
+		mailActionWindow("INBOX", "inbox", 7, 3).Messages[0],
+	)
+	for _, message := range window.Messages {
+		message.Content.HTMLPolicyVersion = 3
+		message.Content.AttachmentMetadataVersion = mailcontent.AttachmentMetadataVersion
+	}
+	corruptedHTML := body
+	window.Messages[0].Content.HTML = &corruptedHTML
+	window.Messages[1].Content.Text = "healthy cached body"
+	window.Messages[2].Content.HTML = nil
+	window.Messages[2].Content.Text = "stale text\x00"
+	_, server, accountID, ids := mailActionHTTP(t, roots, port, []store.MailboxWindow{window})
+	configRequest(t, server, "PATCH", "/api/v1/settings", `{"pollIntervalSeconds":3600}`, 200)
+	stream, stop := openEvents(t, server, accountID)
+	defer stop()
+	syncPath := "/api/v1/accounts/" + accountID + "/sync"
+	configRequest(t, server, "POST", syncPath, "", 202)
+	awaitFrame(t, stream, "event: messages.changed", ids["1"], ids["3"])
+	// The fixture only exposes INBOX, so a successful sync reports a missing junk folder.
+	awaitFrame(t, stream, "event: account.changed", `"status":"warning"`, `"lastSyncedAt":"`)
+	if metadata.Load() != 1 || structures.Load() != 2 || bodies.Load() != 2 {
+		t.Fatalf("first sync FETCH counts: metadata=%d, structure=%d, body=%d", metadata.Load(), structures.Load(), bodies.Load())
+	}
+
+	var detail store.MessageDetail
+	response := configRequest(t, server, "GET", "/api/v1/messages/"+ids["1"], "", 200)
+	require(t, json.Unmarshal(response, &detail))
+	if detail.ID != ids["1"] || detail.DisplayTime != window.Messages[0].DisplayTime ||
+		detail.Text != decoded || detail.HTML == nil || *detail.HTML != "<p>"+decoded+"</p>" {
+		t.Fatalf("cached Exmail body did not heal in place: %s", response)
+	}
+	response = configRequest(t, server, "GET", "/api/v1/messages/"+ids["3"], "", 200)
+	require(t, json.Unmarshal(response, &detail))
+	if detail.ID != ids["3"] || detail.DisplayTime != window.Messages[2].DisplayTime ||
+		detail.Text != encoded || detail.HTML != nil {
+		t.Fatalf("cached text-only NUL did not heal and strip embedded NUL: %s", response)
+	}
+
+	configRequest(t, server, "POST", syncPath, "", 202)
+	awaitFrame(t, stream, "event: account.changed", `"status":"warning"`, `"lastSyncedAt":"`)
+	if metadata.Load() != 2 || structures.Load() != 2 || bodies.Load() != 2 {
+		t.Fatalf("second sync FETCH counts: metadata=%d, structure=%d, body=%d", metadata.Load(), structures.Load(), bodies.Load())
 	}
 }
 
